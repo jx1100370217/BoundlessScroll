@@ -263,7 +263,7 @@ install -m 0644   "$SCROLL_HOME/pika-download/comfy/loras/pika_h3_flex_ref2va_co
 
 分集后期使用已完成的 1080p 成片作为底片。`package_episode.py` 从 `nameCards` 和 `timeCards` 读取名牌与时间字卡，按镜头标识、偏移和持续时间排版，保留对白字幕。时间字卡仅用于剧本明确的大幅时间跳跃，文案如「三年后」。脚本根据完整分集剧本判断剧终，在其他集的最后一个镜头以大号毛笔字单列竖排「未完待续」，并核对输出帧数及 H3 音频包。审片版应另存，画面和字幕经复核后再发布。
 
-用定版人脸图作为 `codex_image` 的实际输入，按本集情节生成完整封面底图。第 9 集起，`images` 只填一张整图，`generation_receipt` 填生图和人物自检记录。`make_covers.py` 核对底图与定版参考的校验值，再排剧名和集数，导出 1080×1440 与 1080×1920。可用 `--episode` 处理已通过底图自检的分集。完整标题与集数位于两种规格的共同安全区。可用 `--title-font` 或计划的 `title_font` 指定[思源黑体特黑](https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Black.otf)。用第 4 步的 Python 安装 Pillow。片中毛笔字沿用 `MaShanZheng.ttf`。
+用当前作品的定版人脸图作为 `codex_image` 的实际输入，按本集情节生成完整封面底图。新制封面的 `images` 只填一张整图，`generation_receipt` 填生图和人物自检记录。`make_covers.py` 核对底图与定版参考的校验值，再排剧名和集数，导出 1080×1440 与 1080×1920。可用 `--episode` 处理已通过底图自检的分集。完整标题与集数位于两种规格的共同安全区。可用 `--title-font` 或计划的 `title_font` 指定[思源黑体特黑](https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Black.otf)。用第 4 步的 Python 安装 Pillow。片中毛笔字沿用 `MaShanZheng.ttf`。
 
 封面计划中每集的 `release_copy` 写入 `hook` 和 `topics`。导出时在 `发布文案/` 同步保存 UTF-8 文本，包含完整剧名、集数、本集看点与话题。计划设置 `"ai_generated": true` 时，文案会带上「内容由AI生成」。
 
