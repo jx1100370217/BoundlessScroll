@@ -61,8 +61,8 @@ def card_bounds(card, width, height):
     if kind == "end":
         size, step = continuation_metrics(width, height)
         w, h = size + 32, step * len(card["text"]) + 16
-        center = round(width * (.175 if card.get("side") == "left" else .825))
-        top = min(round(height * card.get("top", .34)), int(height * .77) - h)
+        center = round(width * {"left": .175, "center": .5}.get(card.get("side"), .825))
+        top = min(round(height * card.get("top", .34)), int(height * .80) - h)
         return center - w // 2, top, w, h
     align = {"left": .275, "right": .725}.get(card.get("side"), .5)
     return round(width * align) - 207, round(height * card.get("top", .077)) - 73, 414, 164
@@ -97,17 +97,21 @@ def position_cards(source, cards, geometry, detector_path):
             elif card["variant"] == "end":
                 choices += [dict(card, side=side, top=top) for top in (.34, .14, .46)
                             for side in ("left", "right")]
+                choices += [dict(card, side=side, top=.49) for side in ("right", "left")]
+                choices.append(dict(card, side="center", top=.095))
             else:
                 choices += [dict(card, side=side, top=.077)
                             for side in ("center", "right", "left")]
+            occupied = faces + [card_bounds(placed, width, height) for placed in result
+                                if first < placed["end_frame_exclusive"] and last >= placed["start_frame"]]
             for candidate in choices:
                 x, y, w, h = card_bounds(candidate, width, height)
                 if all(x + w + 10 <= a or a + b + 10 <= x or y + h + 10 <= c or c + d + 10 <= y
-                       for a, c, b, d in faces):
+                       for a, c, b, d in occupied):
                     result.append(candidate)
                     break
             else:
-                raise CaptionPlacementError(f'{card["id"]}: confirm a position clear of faces')
+                raise CaptionPlacementError(f'{card["id"]}: no position clear of faces and other cards')
     finally:
         capture.release()
     return result
@@ -191,10 +195,12 @@ def compile_cards(timeline, script, episode, content):
         events.append(dict(card, start_frame=start, end_frame_exclusive=end))
     if episode != max(episode_numbers):
         last = shots[-1]
+        placement = {key: value for key, value in content.get("continuationPlacement", {}).items()
+                     if key in ("side", "top")}
         events.append({"id": "continuation", "variant": "end", "text": "未完待续", "side": "right",
                        "anchor": last.get("id") or f'{last["group"]:03}-{last["segment"]:03}',
                        "start_frame": max(last["start_frame"], frame_count - round(2.8 * fps)),
-                       "end_frame_exclusive": frame_count})
+                       "end_frame_exclusive": frame_count, **placement})
     return fps, frame_count, events
 
 

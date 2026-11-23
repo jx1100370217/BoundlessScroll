@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from episode_review import AWAITING_REVIEW, REGISTRATION
 from production_progress import DIRECTORY, read_json
 
 
@@ -22,6 +23,7 @@ PHASES = {
 EVENT_NAMES = {
     **PHASES, "planned": "分镜计划已保存", "sampled": "镜头采样已结束", "assembled": "已拼接镜头",
     "exported": "已完成导出", "failed": "制作出错", "interrupted": "制作已中断",
+    AWAITING_REVIEW: "初版已合成，待逐段自检", "review_ready": "复验通过，已交审片",
 }
 MEDIA_TYPES = {
     ".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png",
@@ -156,6 +158,8 @@ def slot_state(receipt, video, queue, reviewed):
         return "failed"
     if video:
         return "reviewed" if reviewed else "rendered"
+    if receipt.get("paused_job"):
+        return "paused"
     if job:
         return "receipt" if online else "offline"
     return "planned"
@@ -226,7 +230,7 @@ def sequence_shots(project, config, timeline, queue, media):
             ] if len(keyframes) == 2 else (None, None)
             shots.append({
                 "id": segment.get("id", label), "label": label, "title": segment.get("title", f"机位 {group_number}"),
-                "frames": item.get("frames", count), "text": segment.get("speech_text") or segment.get("prompt", ""),
+                "frames": item.get("frames", receipt.get("frames", count)), "text": segment.get("speech_text") or segment.get("prompt", ""),
                 "anchors": bool(first and first.is_file() and last and last.is_file()),
                 "image": media_url(media, first), "video": media_url(media, video),
                 "state": slot_state(receipt, video, queue, False),
@@ -235,7 +239,12 @@ def sequence_shots(project, config, timeline, queue, media):
     return shots
 
 
-def export_file(project):
+def export_file(project, gate):
+    if gate:
+        if gate.get("state") != "published":
+            return None
+        delivery = Path(gate["delivery"])
+        return delivery if matches_digest(delivery, gate.get("sha256")) else None
     registered = project.progress.get("delivery")
     candidates = [Path(registered)] if registered else []
     candidates.extend(sorted(project.output.glob("*_H3原生1080P.mp4")))
@@ -243,6 +252,48 @@ def export_file(project):
     if project.scenes and re.fullmatch(r"ep\d+", project.key):
         candidates.append(project.output / f"第{project.key[2:]}集_{project.title}.mp4")
     return next((p for p in candidates if p.is_file()), None)
+
+
+def retake_state(project, queue, media, gate, movie):
+    index = read_json(project.output / "retakes/index.json", {})
+    rows = project.progress.get("retakes", {}).copy()
+    rows.update((row["id"], row) for row in index.get("shots", []))
+    proof = file_in(project.output, gate.get("proof") or index.get("proof"))
+    if not rows and not proof:
+        return [], None, {}, None
+    clips = project.output / "clips"
+    receipts = (path for path in clips.glob("*/*.json") if path.stem in rows)
+    latest = {path.stem: str(path.relative_to(clips)) for path in sorted(receipts, key=modified)}
+    release = movie if proof else None
+    review = read_json(proof, {}) if release else {}
+    if (not release or release.suffix != ".mp4" or review.get("status") != "checked"
+            or review.get("frames", 0) < 1 or not review.get("shots")
+            or not matches_digest(release, review.get("sha256"))):
+        release, review = None, {}
+    included = {shot["id"]: file_in(project.output, shot["path"])
+                for shot in review.get("shots", []) if shot["id"] in rows}
+    retakes = []
+    selected = project.progress.get("receipts", {})
+    for name, row in rows.items():
+        receipt_path = file_in(clips, row.get("receipt") or selected.get(name) or latest.get(name))
+        receipt = read_json(receipt_path, {}) if receipt_path else {}
+        video = None
+        if receipt_path and receipt.get("quality", {}).get("status") == "checked":
+            candidate = file_in(clips, str(receipt_path.with_suffix(".mp4")))
+            if matches_digest(candidate, receipt.get("sha256")):
+                video = candidate
+        state = slot_state(receipt, video, queue, reviewed=bool(row.get("source_range")))
+        if video and video == included.get(name):
+            state = "included"
+        elif state == "rendered":
+            state = "needs_review"
+        retakes.append({
+            "id": name, "title": row["title"], "reason": row["reason"],
+            "original_start": row.get("original_start"),
+            "state": state, "video": media_url(media, video),
+            "source_range": row.get("source_range"),
+        })
+    return retakes, release, review, index.get("phase")
 
 
 def snapshot(root, selected, engine, media):
@@ -258,6 +309,15 @@ def snapshot(root, selected, engine, media):
     visual_review = read_json(visual_path, {}) if visual_path else {}
     timeline = read_json(project.output / "timeline.json", {})
     queue = get_queue(engine, project.progress)
+    gate = read_json(project.output / REGISTRATION, {})
+    awaiting_review = gate.get("state") == AWAITING_REVIEW
+    identity_pilot = gate.get("state") == "identity_pilot"
+    series_pause = read_json(root / "runtime/series-generation-paused.json", {})
+    episode_number = int(project.key[2:]) if re.fullmatch(r"ep\d+", project.key) else None
+    paused = bool(episode_number and series_pause
+                  and series_pause["start"] <= episode_number <= series_pause["end"])
+    movie = export_file(project, gate)
+    retakes, revised_movie, continuity, revision_phase = retake_state(project, queue, media, gate, movie)
     shots = (native_shots(project, native, visual_review, queue, media) if native else
              sequence_shots(project, config, timeline, queue, media))
     fps = report.get("fps", config.get("fps", 24))
@@ -267,11 +327,10 @@ def snapshot(root, selected, engine, media):
     reviewed = sum(shot["state"] == "reviewed" for shot in shots)
     running = sum(shot["state"] == "running" for shot in shots)
     queued = sum(shot["state"] == "queued" for shot in shots)
-    movie = export_file(project)
     movie_time = modified(movie) if movie else 0
     evaluation = (read_json(evaluation_path, {}) if evaluation_path and movie_time
                   and modified(evaluation_path) >= movie_time else {})
-    preview = movie or file_in(project.output, "visual.mp4")
+    preview = movie if gate else movie or file_in(project.output, "visual.mp4")
     geometry = None
     if preview:
         try:
@@ -283,7 +342,7 @@ def snapshot(root, selected, engine, media):
     target_size = report.get("delivery_size") or ([1080, 1920] if
                   (source_size[1] or 0) > (source_size[0] or 0) else [1920, 1080])
     measurements = evaluation.get("measurements", [])
-    verified = bool(total and reviewed == total and measurements and visual_review.get("unresolved") == []
+    verified = bool(not retakes and total and reviewed == total and measurements and visual_review.get("unresolved") == []
                     and modified(visual_path) >= movie_time
                     and evaluation.get("native_audio_verified") and evaluation.get("complete_subtitles")
                     and evaluation.get("geometry") == target_size == geometry
@@ -292,7 +351,38 @@ def snapshot(root, selected, engine, media):
                     and matches_digest(movie, report.get("file_sha256")))
     active = worker_active(project.progress)
     phase = project.progress.get("phase")
-    if running or queued:
+    retake_checked = sum(shot["state"] in {"reviewed", "included"} for shot in retakes)
+    retake_active = any(shot["state"] in {"running", "queued", "receipt"} for shot in retakes)
+    if revised_movie:
+        status, tone = "复验通过 · 待审片", "waiting"
+    elif identity_pilot:
+        if phase == "failed":
+            status, tone = "定版样镜需处理", "failed"
+        elif active or running or queued:
+            status, tone = "正在生成定版样镜", "running"
+        else:
+            status, tone = "定版样镜待复验", "waiting"
+    elif paused:
+        status, tone = ("旧分镜已清空 · 待重做" if gate.get("state") == "needs_regeneration"
+                        else "后续生成已暂停"), "waiting"
+    elif awaiting_review:
+        status, tone = "初版已合成 · 逐段自检待完成", "waiting"
+    elif retakes:
+        if revision_phase == "assembling":
+            status, tone = "正在重合成", "running"
+        elif revision_phase == "validating":
+            status, tone = "正在复验修订版", "running"
+        elif any(s["state"] == "running" for s in retakes):
+            status, tone = "正在补拍", "running"
+        elif any(s["state"] == "queued" for s in retakes):
+            status, tone = "补拍排队中", "running"
+        elif retake_active:
+            status, tone = "正在核对补拍结果", "running"
+        elif any(s["state"] == "failed" for s in retakes):
+            status, tone = "补拍需处理", "failed"
+        else:
+            status, tone = "补拍待复核", "waiting"
+    elif running or queued:
         status, tone = ("正在生成镜头" if running else "镜头已排队"), "running"
     elif active:
         status, tone = PHASES[phase], "running"
@@ -334,18 +424,51 @@ def snapshot(root, selected, engine, media):
                    "MP4 已保存" if movie else "待导出", "renders"),
         phase_step(verified, False, "交付", "原生 1080p" if verified else "待验收", "renders"),
     ]
-    frames = report.get("frames") or timeline.get("total_frames") or sum(shot["frames"] for shot in shots)
-    render = {"video": media_url(media, preview), "name": preview.name if preview else None,
-              "subtitle": media_url(media, preview.with_suffix(".srt")) if preview else None,
+    storyboard_frames = report.get("frames") or timeline.get("total_frames") or sum(shot["frames"] for shot in shots)
+    frames = continuity.get("frames", storyboard_frames)
+    if retakes:
+        stages[3] = phase_step(retake_checked == len(retakes), retake_active, "镜头生成",
+                               f"补拍 {retake_checked}/{len(retakes)} 已复核", "retakes")
+    if identity_pilot:
+        stages[3] = phase_step(False, active or retake_active, "镜头生成",
+                               f"定版样镜 {retake_checked}/{len(retakes)} 已复验", "retakes")
+    elif paused:
+        stages[3] = phase_step(False, False, "镜头生成",
+                               f"已暂停 · {rendered}/{total}" if total else "已暂停", "retakes" if retakes else "storyboard")
+    if retakes or revised_movie:
+        checking = revision_phase == "validating" and not revised_movie
+        composing = revision_phase == "assembling" and not revised_movie
+        stages[4] = phase_step(bool(revised_movie), checking, "音画复核",
+                               f"{len(continuity['shots'])} 镜头已复验" if revised_movie else "修订版待复验",
+                               "retakes" if retakes else "records")
+        if not revised_movie:
+            stages[6] = phase_step(False, composing or checking, "合成导出",
+                                   "修订版复验中" if checking else "修订版待导出", "renders")
+        else:
+            stages[6] = phase_step(True, False, "合成导出", "审片版 MP4 已保存", "renders")
+    if awaiting_review:
+        stages[6] = phase_step(True, False, "合成导出", "初版已合成", "renders")
+        stages[7] = phase_step(False, False, "交付", "复验后交审片", "renders")
+    video = media_url(media, preview)
+    subtitle = media_url(media, preview.with_suffix(".srt")) if preview else None
+    if revised_movie:
+        version = "?v=" + continuity["sha256"][:12]
+        video += version
+        if subtitle:
+            subtitle += version
+    render = {"video": video, "name": preview.name if preview else None,
+              "subtitle": subtitle,
               "geometry": geometry,
-              "preview": bool(preview and not movie), "verified": verified}
+              "preview": bool(preview and not movie), "verified": verified,
+              "edition": "复验通过 · 待审片" if revised_movie else "初版" if retakes else None}
     records = []
     if all(source_size):
         records.append({"label": "采样设置", "title": f"{source_size[0]}×{source_size[1]} · {fps} fps",
                         "text": "画面与声音同时采样" if config.get("native_audio") else "读取现有镜头配置"})
     if total:
-        records.append({"label": "镜头进度", "title": f"{rendered} / {total} 个镜头",
-                        "text": f"生成中 {running} · 排队 {queued} · 已复核 {reviewed}"})
+        records.append({"label": "初版镜头" if retakes else "镜头进度", "title": f"{rendered} / {total} 个镜头",
+                        "text": f"生成中 {running} · 排队 {queued}" if retakes else
+                                f"生成中 {running} · 排队 {queued} · 已复核 {reviewed}"})
     if evaluation.get("native_audio_verified"):
         records.append({"label": "原声音轨", "title": "H3 原声已核对", "text": "音轨来自同一次 H3 采样"})
     offsets = [abs(m["offset25"]) for m in measurements if isinstance(m.get("offset25"), (int, float))]
@@ -355,6 +478,12 @@ def snapshot(root, selected, engine, media):
     if verified:
         records.append({"label": "画面复核", "title": f"{reviewed} 个镜头已逐镜检查",
                         "text": "已核对画面清晰度、可见人脸和五官稳定性"})
+    if revised_movie:
+        records.append({"label": "动作与接点", "title": f"{len(continuity['shots'])} 个镜头已复验",
+                        "text": "已复核关键动作、镜头衔接、H3 原声和字幕"})
+    elif awaiting_review:
+        records.append({"label": "交片前自检", "title": "初版待逐段自检",
+                        "text": "核对关键动作、镜头接点、对白节奏和字幕"})
     if project.progress.get("error"):
         records.insert(0, {"label": "任务出错", "title": "最近一次运行", "text": project.progress["error"]})
     events = [{"time": event["time"], "title": EVENT_NAMES[event["phase"]]}
@@ -371,6 +500,8 @@ def snapshot(root, selected, engine, media):
         "projects": [{"id": p.key, "title": p.title, "episode": bool(p.scenes)} for p in projects.values()],
         "id": project.key, "title": project.title, "status": status, "tone": tone, "online": queue[0],
         "shots": shots, "stages": stages, "scenes": scenes, "fps": fps, "seconds": frames / fps,
+        "shot_count": len(continuity.get("shots", shots)), "storyboard_seconds": storyboard_frames / fps,
+        "retakes": retakes,
         "render": render, "records": records, "events": events, "current": current,
         "updated": max([project.progress.get("updated", 0), modified(project.manifest)]
                        + [event["time"] for event in events]),

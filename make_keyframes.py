@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Generate the storyboard's original frames with the local novel-h3-studio image provider."""
+"""Generate storyboard images with the local Codex CLI subscription."""
 import argparse
+from hashlib import file_digest
 import json
 from pathlib import Path
 import subprocess
@@ -18,23 +19,42 @@ frames = plan.parent / 'frames'
 assets.mkdir(exist_ok=True)
 frames.mkdir(exist_ok=True)
 studio = args.studio.resolve()
-for task in json.loads(plan.read_text()):
+tasks = json.loads(plan.read_text())
+if any(not (assets / task['file']).exists() for task in tasks):
+    login = subprocess.run(['codex', 'login', 'status'], capture_output=True, text=True)
+    if login.returncode or 'Logged in using ChatGPT' not in login.stdout + login.stderr:
+        raise SystemExit('Sign in to the local Codex CLI with ChatGPT before generating images.')
+for task in tasks:
     target = assets / task['file']
+    generated = None
     if not target.exists():
         request = dict(prompt=task['prompt'], output_path=str(target),
-                       reference_paths=[str(assets / name) for name in task['references']],
-                       image_model='gpt-image-2.5-sunburst')
+                       extra_instructions="Use only the PNG generated in this exact Codex session. Other concurrent image jobs may finish more recently. Resolve the file inside this session's generated_images directory.",
+                       reference_paths=[str(assets / name) for name in task['references']])
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as payload:
             json.dump(request, payload, ensure_ascii=False)
             payload.flush()
             result = subprocess.run([str(studio / '.venv-openmontage/bin/python'),
                                      'studio.py', 'tool', 'codex_image', '@' + payload.name],
-                                    cwd=studio, check=True, text=True, stdout=subprocess.PIPE)
+                                    cwd=studio, text=True, stdout=subprocess.PIPE)
+            if not result.stdout:
+                result.check_returncode()
             response = json.loads(result.stdout)
-            if not response['success']:
+            if result.returncode or not response['success']:
                 raise RuntimeError(response.get('error', 'Image generation failed'))
+            generated = response['data']
     with Image.open(target) as image:
         image.load()
+        if generated is not None:
+            with target.open('rb') as file:
+                sha256 = file_digest(file, 'sha256').hexdigest()
+            if generated['provider'] != 'codex_subscription' or generated['sha256'] != sha256:
+                raise RuntimeError(f'Could not verify the Codex subscription output at {target}')
+            receipt = dict(provider=generated['provider'], entry_point='codex exec / image_gen',
+                           codex_model=generated.get('codex_model'), image_model=None,
+                           source_size=list(image.size), sha256=sha256)
+            target.with_suffix('.receipt.json').write_text(
+                json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         cells = task.get('cells', [])
         for n, name in enumerate(cells):
             if name is None:

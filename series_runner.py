@@ -5,10 +5,12 @@ from pathlib import Path
 import subprocess
 import time
 
+from cast_continuity import CAST_LOCK, read_lock_for_episode
+from episode_review import AWAITING_REVIEW, REGISTRATION, checked_export, publish_review, register_draft
 from native_media import DialogueMismatch
 from native_qa import ShotRejected
-from package_episode import PACKAGE_LAYOUT_VERSION, CaptionPlacementError, digest, load, package
-from production_progress import track
+from package_episode import CaptionPlacementError, load, package
+from production_progress import read_json, track
 from render_series import THERE, render_series
 from run_workflow import save_json
 
@@ -60,7 +62,8 @@ def prepare_cards(storyboard, timeline, time_jumps):
     return {"nameCards": names, "timeCards": time_cards}
 
 
-def verify_render_paths(dest, timeline):
+def verify_render_paths(dest, timeline, config):
+    cast_version = config.get("cast_lock_sha256")
     for slot in timeline["segments"]:
         receipt = load((dest / slot["path"]).with_suffix(".json"))
         graph = receipt["graph"]
@@ -72,6 +75,35 @@ def verify_render_paths(dest, timeline):
                         and graph["17"]["inputs"]["audio"] == ["16", 1])
         if not native_audio:
             raise ValueError("An episode shot is missing the H3 jointly sampled sound")
+        if cast_version:
+            if receipt.get("cast_lock_sha256") != cast_version:
+                raise ValueError(f'{slot["path"]}: used a different cast lock')
+            role_references = receipt.get("identity_references", [])
+            plan = config["groups"][slot["group"] - 1]["segments"][slot["segment"] - 1]
+            expected = [(role["name"], role["speaking"]) for role in plan.get("identity_references", [])]
+            if [(role["name"], role["speaking"]) for role in role_references] != expected:
+                raise ValueError(f'{slot["path"]}: cast differs from the shot plan')
+            anchors = [graph[value[0]]["inputs"].get("image") or graph[value[0]]["inputs"].get("audio")
+                       for name, value in request.items() if name.startswith(("ref_images.", "ref_audios."))]
+            motion_anchors = []
+            if any("motion" in role for role in plan.get("identity_references", [])):
+                motion_anchors = [graph[graph[value[0]]["inputs"]["video"][0]]["inputs"]["file"]
+                                  for name, value in request.items() if name.startswith("ref_videos.")]
+            for role, reference in zip(role_references, plan.get("identity_references", [])):
+                kinds = ["face"]
+                if role["speaking"]:
+                    kinds.append("voice")
+                if "motion" in reference:
+                    kinds.append("motion")
+                for kind in kinds:
+                    asset = role.get(kind, {})
+                    inputs = motion_anchors if kind == "motion" else anchors
+                    if (asset.get("sha256") != reference[kind]["sha256"] or asset["file"] not in inputs
+                            or Path(asset["file"]).stem != asset["sha256"]):
+                        raise ValueError(f'{slot["path"]}: missing fixed {kind} reference of {role["name"]}')
+            if guide_sha := plan.get("guide_audio_sha256"):
+                if Path(graph["23"]["inputs"]["audio"]).stem != guide_sha:
+                    raise ValueError(f'{slot["path"]}: timed dialogue guide differs from the shot plan')
 
 
 def run(args):
@@ -93,35 +125,85 @@ def run(args):
             return
         title = f'第{number:02d}集_{episode["title"]}'
         base_dir = THERE / f"renders/ep{number:02d}"
+        project = THERE / f"examples/ep{number:02d}"
+        manifest = project / "project.json"
         out = args.output / f"{title}_字幕审片版.mp4"
-        receipt_path = out.with_suffix(".packaging.json")
-        if out.is_file() and receipt_path.is_file():
-            receipt = load(receipt_path)
-            if receipt.get("layout_version") == PACKAGE_LAYOUT_VERSION and receipt["sha256"] == digest(out):
+        if args.publish_checked:
+            if publish_review(base_dir, manifest):
+                print(f"Episode {number}: {out}", flush=True)
+            continue
+        pause = read_json(THERE / "runtime/series-generation-paused.json", {})
+        if pause and pause["start"] <= number <= pause["end"]:
+            print(f"Episode {number}: production is paused", flush=True)
+            return
+        managed_review = number >= 3
+        if managed_review:
+            if not CAST_LOCK.is_file():
+                raise ValueError("The canonical cast lock is required before resuming this series")
+            cast_version, _ = read_lock_for_episode(number)
+            gate = base_dir / REGISTRATION
+            revision = read_json(gate, {})
+            if revision.get("state") == "published" and checked_export(out, revision["sha256"]):
                 continue
+            if revision.get("state") == AWAITING_REVIEW:
+                try:
+                    if publish_review(base_dir, manifest):
+                        continue
+                except ValueError as error:
+                    print(f"Episode {number}: {error}", flush=True)
+                    continue
+                if checked_export(base_dir / revision["candidate"], revision["sha256"]):
+                    continue
+            storyboard = CAST_LOCK.parent / project.name / "storyboard.json"
+            if not storyboard.is_file():
+                report["episodes"][key] = {"status": "needs_storyboard_review", "title": episode["title"]}
+                save_json(state, report)
+                print(f"Episode {number}: reviewed staging and keyframes are required", flush=True)
+                return
+            base_dir.mkdir(parents=True, exist_ok=True)
+            save_json(gate, {"state": "producing", "delivery": str(out)})
+            candidate = base_dir / "review" / out.name
+        else:
+            if checked_export(out):
+                continue
+            candidate = out
         report["episodes"][key] = {"status": "producing", "title": episode["title"]}
         save_json(state, report)
         try:
-            render_series(args.source, args.output / "原声母版", number, number, dialogue_retries=2)
+            render_series(args.source, None if managed_review else args.output / "原声母版",
+                          number, number, dialogue_retries=2)
         except (DialogueMismatch, ShotRejected) as error:
             report["episodes"][key].update(status="needs_shot_review", error=str(error))
             save_json(state, report)
-            print(f"Episode {number}: waiting for shot review before starting the next episode", flush=True)
+            print(f"Episode {number}: shot needs review", flush=True)
+            if managed_review:
+                continue
             return
-        timeline = load(base_dir / "timeline.json")
-        verify_render_paths(base_dir, timeline)
-        project = THERE / f"examples/ep{number:02d}"
+        timeline_path = base_dir / "timeline.json"
+        timeline = load(timeline_path)
+        config = load(manifest)
+        if managed_review and config.get("cast_lock_sha256") != cast_version:
+            raise ValueError("The current canonical cast lock is required for this series")
+        verify_render_paths(base_dir, timeline, config)
         cards = prepare_cards(load(project / "storyboard.json"), timeline, time_jumps.get(key, []))
         try:
-            with track(project / "project.json", base_dir, "exporting", "exported", delivery=out):
+            phase = AWAITING_REVIEW if managed_review else "exported"
+            with track(manifest, base_dir, "exporting", phase, delivery=None if managed_review else out):
                 package(base_dir / f"{title}.mp4", timeline, script, number, cards,
-                        args.brush_font, out, args.face_detector)
+                        args.brush_font, candidate, args.face_detector)
+                if managed_review:
+                    register_draft(base_dir, candidate, timeline_path, out, cast_version=cast_version)
         except CaptionPlacementError as error:
             report["episodes"][key].update(status="needs_card_placement", error=str(error))
             save_json(state, report)
-            print(f"Episode {number}: waiting for caption placement before starting the next episode", flush=True)
+            print(f"Episode {number}: caption placement needs review", flush=True)
+            if managed_review:
+                continue
             return
-        report["episodes"][key].update(status="needs_review", review=str(out))
+        if managed_review:
+            report["episodes"][key].update(status=AWAITING_REVIEW)
+        else:
+            report["episodes"][key].update(status="needs_review", review=str(out))
         save_json(state, report)
 
 
@@ -133,6 +215,7 @@ if __name__ == "__main__":
     parser.add_argument("--end", type=int, default=25)
     parser.add_argument("--face-detector", type=Path)
     parser.add_argument("--wait-unit")
+    parser.add_argument("--publish-checked", action="store_true")
     args = parser.parse_args()
     for name in ("source", "output", "story_notes", "brush_font"):
         setattr(args, name, getattr(args, name).resolve())

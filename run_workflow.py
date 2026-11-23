@@ -95,32 +95,69 @@ def build_graph(cfg, segment, first, last, folder, index, seed, previous_folder)
 def reference_take(graph, segment):
     """Use the same anchor-plus-reference graph as the accepted hybrid takes."""
     source = graph["8"]["inputs"]
-    audio = segment["guide_audio"]
-    speech = segment["speech_text"]
+    audio = segment.get("guide_audio")
+    speech = segment.get("speech_text", "")
     body = segment["prompt"].split("integrated_multimodal_description:", 1)[1]
     action, soundscape = body.split("overall_soundscape:", 1)
+    identities = segment.get("identity_references", [])
+    subjects = ["<Picture 1> is the first composition and scene reference."]
+    reference_inputs = {"ref_images.ref_image_0": ["6", 0]}
+    retention = ["Follow the scene, positions, wardrobe and props of <Picture 1>."]
+    if audio:
+        graph["23"]["inputs"]["audio"] = audio
+        reference_inputs["ref_audios.ref_audio_0"] = ["23", 0]
+        subjects.append("<Audio 1> carries the scripted words and their timing.")
+        retention.append("Use <Audio 1> for the words and timing.")
+    sound_index = int(bool(audio))
+    motion_index = 0
+    for idx, role in enumerate(identities, 1):
+        image_node = str(40 + idx)
+        graph[image_node] = node("LoadImage", image=role["face"]["file"])
+        reference_inputs[f"ref_images.ref_image_{idx}"] = [image_node, 0]
+        subjects.append(f'<Picture {idx + 1}> is the established face of {role["name"]}.')
+        retention.append(f'Keep {role["name"]} recognizable as <Picture {idx + 1}> in every frame.')
+        if motion := role.get("motion"):
+            video_node, frames_node = str(100 + motion_index * 2), str(101 + motion_index * 2)
+            graph[video_node] = node("LoadVideo", file=motion["file"])
+            graph[frames_node] = node("GetVideoComponents", video=[video_node, 0])
+            reference_inputs[f"ref_videos.ref_video_{motion_index}"] = [frames_node, 0]
+            motion_index += 1
+            subjects.append(f'<Video {motion_index}> shows the approved facial motion of {role["name"]}.')
+            retention.append(f'Preserve the face in <Video {motion_index}> through turns and speech in the present scene.')
+        if role["speaking"]:
+            voice_node = str(60 + sound_index)
+            graph[voice_node] = node("LoadAudio", audio=role["voice"]["file"])
+            reference_inputs[f"ref_audios.ref_audio_{sound_index}"] = [voice_node, 0]
+            sound_index += 1
+            subjects.append(f'<Audio {sound_index}> is the established speaking voice of {role["name"]}.')
+            retention.append(f'Keep {role["name"]} speaking in the same vocal identity as <Audio {sound_index}>.')
+    if not identities:
+        subjects = ["<Picture 1> is the first composition and scene-identity reference. "
+                    "<Audio 1> carries the target voice and timing."]
+        retention = ["Keep the positions, people, clothing and props of <Picture 1>.",
+                     "Follow the spoken performance in <Audio 1>."]
+    delivery = f" Heard aloud in the scene: <d>[Chinese] {speech}</d>" if speech else ""
     prompt = (
-        "subject_definitions:\n<Picture 1> is the first composition and scene-identity reference. "
-        "<Audio 1> carries the target voice and timing.\n\n"
+        "subject_definitions:\n" + "\n".join(subjects) + "\n\n"
         + ("summary: [keyframe completion + audio reference] Carry the action forward from the opening reference.\n\n"
            if segment.get("open_tail") else
            "summary: Continue from the opening and closing guides as a single live-action scene.\n\n") +
-        "retention_analysis: Keep the positions, people, clothing and props of <Picture 1>. "
-        "Follow the spoken performance in <Audio 1>.\n\n"
-        f"detailed_description: {action.strip()} Heard aloud in the scene: <d>[Chinese] {speech}</d>\n\n"
+        "retention_analysis: " + " ".join(retention) + "\n\n" +
+        f"detailed_description: {action.strip()}{delivery}\n\n"
         f"overall_soundscape: {soundscape.strip()}"
     )
     graph["1"]["inputs"]["unet_name"] = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
     graph["4"]["inputs"].update(lora_name="pika_h3_flex_ref2va_comfy_bf16.safetensors", strength_model=1.0)
-    graph["12"]["inputs"]["steps"] = 6
+    graph["12"]["inputs"]["steps"] = segment.get("reference_steps", 6)
     graph["8"] = node("MiniMaxH3ReferenceToVideo", clip=["2", 0], vae=["3", 0], audio_vae=["21", 0],
                       prompt=prompt, width=source["width"], height=source["height"],
                       length=source["length"], ref_image_size="match",
-                      **{"ref_images.ref_image_0": ["6", 0], "ref_audios.ref_audio_0": ["23", 0]})
-    graph["23"]["inputs"]["audio"] = audio
-    graph["27"] = node("MiniMaxH3AddGuide", positive=["8", 0], latent=["8", 1], vae=["3", 0],
-                       image=["6", 0], frame_idx=0)
-    guide = ["27", 0]
+                      **reference_inputs)
+    guide = ["8", 0]
+    if "19" not in graph or not identities:
+        graph["27"] = node("MiniMaxH3AddGuide", positive=guide, latent=["8", 1], vae=["3", 0],
+                           image=["6", 0], frame_idx=0)
+        guide = ["27", 0]
     if not segment.get("open_tail"):
         graph["28"] = node("MiniMaxH3AddGuide", positive=guide, latent=["8", 1], vae=["3", 0],
                            image=["7", 0], frame_idx=-1)
@@ -128,7 +165,10 @@ def reference_take(graph, segment):
     if "29" in graph:
         graph["29"]["inputs"]["positive"] = guide
         guide = ["29", 0]
-    graph["24"]["inputs"]["positive"] = guide
+    if "24" in graph:
+        graph["24"]["inputs"]["positive"] = guide
+    else:
+        graph["9"]["inputs"]["conditioning"] = guide
     return graph
 
 
@@ -150,6 +190,34 @@ def upload(session, path):
         info = response_json(session.post(BASE + "/upload/image", files={"image": (name, stream)},
                              data={"subfolder": "h3_multi_fl2va", "overwrite": "true"}, timeout=120))
     return "/".join(filter(None, (info.get("subfolder"), info["name"])))
+
+
+def prepare_segment(session, folder, segment, uploads):
+    def send(name):
+        if name not in uploads:
+            uploads[name] = upload(session, (folder / name).resolve())
+        return uploads[name]
+
+    segment = dict(segment)
+    if guide := segment.get("guide_audio"):
+        segment["guide_audio"] = send(guide)
+    if anchor := segment.get("motion_anchor"):
+        segment["motion_anchor"] = dict(anchor, image=send(anchor["image"]))
+    if references := segment.get("identity_references"):
+        uploaded = []
+        for role in references:
+            item = dict(role)
+            kinds = ["face"]
+            if role["speaking"]:
+                kinds.append("voice")
+            if "motion" in role:
+                kinds.append("motion")
+            for kind in kinds:
+                ref = role[kind]
+                item[kind] = dict(ref, file=send(ref["file"]))
+            uploaded.append(item)
+        segment["identity_references"] = uploaded
+    return segment
 
 
 def get_result(session, job):
@@ -205,7 +273,7 @@ def reusable_take(graph, output, label):
              saved.get("quality", {}).get("status") != "rejected"))
 
 
-def sample_clip(session, graph, output, label, index, needs_latent, progress):
+def sample_clip(session, graph, output, label, index, needs_latent, progress, *, front=False):
     key = take_key(graph, output)
     folder = f"h3_multi_fl2va/{key}"
     graph["18"]["inputs"]["filename_prefix"] = f"{folder}/shot{index:03}"
@@ -226,7 +294,10 @@ def sample_clip(session, graph, output, label, index, needs_latent, progress):
         return clip, receipt, folder
     job = saved.get("pending_job")
     if not job:
-        job = response_json(session.post(BASE + "/prompt", json={"prompt": graph}, timeout=60))["prompt_id"]
+        request = {"prompt": graph}
+        if front:
+            request["front"] = True
+        job = response_json(session.post(BASE + "/prompt", json=request, timeout=60))["prompt_id"]
         save_json(receipt, {"pending_job": job, "graph": graph})
     print(f"{label}: {job}", flush=True)
     try:
@@ -249,7 +320,53 @@ def sample_clip(session, graph, output, label, index, needs_latent, progress):
                         "sha256": hashlib.sha256(clip.read_bytes()).hexdigest()})
     return clip, receipt, folder
 
+def verify_cast_inputs(manifest, cfg):
+    from cast_continuity import CAST_LOCK, read_lock_for_episode, verify_asset
+    from package_episode import digest
+
+    cast_version = cfg.get("cast_lock_sha256")
+    episode = cfg.get("episode")
+    if episode is not None and episode >= 9:
+        from episode_handoff import requires_previous_ending
+        if bool(cfg.get("cross_episode")) != requires_previous_ending(episode):
+            raise ValueError("第9集使用独立开场，从第10集开始必须读取前集采用的片尾")
+    if not cast_version:
+        if episode is not None and episode >= 9:
+            raise ValueError("第9集起须绑定第1集顾承川和第6集林小满的定版人脸")
+        return
+    actual, actors = read_lock_for_episode(episode)
+    if cast_version != actual or not cfg.get("native_audio"):
+        raise ValueError("Compile again with the current canonical cast references and native H3 sound")
+    storyboard = CAST_LOCK.parent / manifest.parent.name / "storyboard.json"
+    if not storyboard.is_file() or cfg.get("storyboard_sha256") != digest(storyboard):
+        raise ValueError("Compile again with the reviewed staging and keyframes")
+    for group in cfg["groups"]:
+        for shot in group["segments"]:
+            speakers = {speaker for line in shot.get("guide_lines", ()) for speaker in line["speakers"]}
+            if shot.get("guide_audio"):
+                if not speakers or not shot.get("guide_audio_sha256"):
+                    raise ValueError(f'{shot["id"]}: timed guide must use the locked voice')
+                verify_asset(manifest.parent, {"file": shot["guide_audio"], "sha256": shot["guide_audio_sha256"]})
+            references = shot.get("identity_references", [])
+            if speakers != {role["name"] for role in references if role["speaking"]}:
+                raise ValueError(f'{shot["id"]}: speaker references differ from the timed dialogue')
+            for role in references:
+                actor = actors[role["name"]]
+                kinds = ["face"]
+                if role["speaking"]:
+                    kinds.append("voice")
+                if "motion" in actor:
+                    kinds.append("motion")
+                for kind in kinds:
+                    ref = role.get(kind, {})
+                    if ref.get("sha256") != actor[kind]["sha256"]:
+                        raise ValueError(f'{shot["id"]}: {role["name"]} uses a different {kind}')
+                    verify_asset(manifest.parent, ref)
+
+
 def render_sequence(manifest, cfg, output, progress):
+    verify_cast_inputs(manifest, cfg)
+    cast_version = cfg.get("cast_lock_sha256")
     context = cfg.get("context_length", 22)
     if cfg.get("fps", 24) != 24 or context not in (5, 22, 39, 56):
         raise ValueError("H3 requires 24 fps and a motion context of 5, 22, 39 or 56 frames")
@@ -260,6 +377,34 @@ def render_sequence(manifest, cfg, output, progress):
         delivery_scale(cfg["width"], cfg["height"])
     session = requests.Session()
     session.trust_env = False
+    opening_motion = None
+    opening_pixels = None
+    if handoff := cfg.get("cross_episode"):
+        from episode_handoff import ending_motion_range, previous_ending
+        from package_episode import digest
+        number = int(manifest.parent.name[2:])
+        previous_output = Path(__file__).resolve().parent / "renders" / f"ep{number - 1:02d}"
+        preceding = previous_ending(previous_output)
+        first = cfg["groups"][0]["segments"][0]["keyframes"][0]
+        if (any(handoff.get(key) != value for key, value in preceding.items())
+                or digest(manifest.parent / first) != handoff["reference_sha256"]):
+            raise ValueError("Recompile the episode against the current preceding ending")
+        if number >= 10:
+            motion = handoff.get("motion_context", {})
+            span, advance = ending_motion_range(previous_output, preceding)
+            motion_file = Path(motion.get("context", "")).resolve()
+            if (motion.get("source_sha256") != preceding["source_sha256"]
+                    or motion.get("source_frames") != span or motion.get("audio_advance_frames") != advance
+                    or not motion_file.is_relative_to(manifest.parent.resolve())
+                    or not motion_file.is_file() or motion.get("context_sha256") != digest(motion_file)
+                    or frame_count(motion_file) != span[1] - span[0]):
+                raise ValueError("须从前集实际采用的尾段提取画面和同期声，再制作首镜")
+            opening_pixels = (upload(session, motion_file), span[1] - span[0], motion)
+        elif handoff["motion_folder"] and response_json(session.post(
+                BASE + "/h3_motion_context/slot_exists",
+                json={"latent_path": handoff["motion_folder"], "clip_index": handoff["motion_index"]},
+                headers={"Origin": BASE}, timeout=30))["exists"]:
+            opening_motion = handoff["motion_folder"]
     frames = {}
     if not cfg["groups"]:
         raise ValueError("At least one group is required")
@@ -286,25 +431,39 @@ def render_sequence(manifest, cfg, output, progress):
     shot_quality = []
     crowd_regions = []
     group_start = 0
+    episode = manifest.parent.name
+    pause_file = Path(__file__).resolve().parent / "runtime/series-generation-paused.json"
     for gid, group in enumerate(cfg["groups"], start=1):
         previous_folder = None
         first_index = group_start
         group_start += len(group["segments"])
         for idx, segment in enumerate(group["segments"], start=1):
+            if cast_version and episode.startswith("ep") and episode[2:].isdigit():
+                pause = read_json(pause_file, {})
+                if pause and pause["start"] <= int(episode[2:]) <= pause["end"]:
+                    raise RuntimeError(f"{episode}: production is paused")
             label = f"g{gid:03}-s{idx:03}"
             if segment.get("cut_in"):
                 previous_folder = None
+            bridge = opening_motion if gid == 1 and idx == 1 else None
+            pixels = opening_pixels if gid == 1 and idx == 1 else None
+            overlap_padding = 17 * ((context + 16) // 17)
+            if pixels:
+                _, prior_count, _ = pixels
+                extra = 17 * ((prior_count + 16) // 17)
+                if segment["num_frames"] + extra > 362:
+                    raise ValueError("首镜需预留前集动作和同期声的重叠帧")
+                segment = dict(segment, num_frames=segment["num_frames"] + extra)
+            elif bridge and segment.get("guide_audio") and segment["num_frames"] + overlap_padding > 362:
+                bridge = None
+            if bridge:
+                previous_folder = bridge
+                if segment.get("guide_audio"):
+                    # The first spoken word follows the overlap taken from the previous episode.
+                    segment = dict(segment, num_frames=segment["num_frames"] + overlap_padding)
             first, last = segment.get("keyframes", group["frames"][idx - 1:idx + 1])
-            guide = segment.get("guide_audio")
-            if guide:
-                if guide not in frames:
-                    frames[guide] = upload(session, (manifest.parent / guide).resolve())
-                segment = dict(segment, guide_audio=frames[guide])
-            if anchor := segment.get("motion_anchor"):
-                image = anchor["image"]
-                if image not in frames:
-                    frames[image] = upload(session, (manifest.parent / image).resolve())
-                segment = dict(segment, motion_anchor=dict(anchor, image=frames[image]))
+            segment = prepare_segment(session, manifest.parent, segment, frames)
+            references = segment.get("identity_references")
             base_seed = segment.get("seed", cfg.get("seed", 61025) + first_index + idx - 1)
             checked = cfg.get("check_native_shots")
             guided = checked and segment.get("speech_text") and segment.get("guide_audio")
@@ -313,7 +472,19 @@ def render_sequence(manifest, cfg, output, progress):
             for attempt in attempts:
                 graph = build_graph(cfg, segment, frames[first], frames[last], "pending", idx,
                                     base_seed + 200000 * attempt, previous_folder)
-                if guided and attempt >= 2:
+                if pixels:
+                    path, prior_count, _ = pixels
+                    graph["19"] = node("LoadVideo", file=path)
+                    graph["70"] = node("GetVideoComponents", video=["19", 0])
+                    graph["9"]["inputs"].update(context_length=str(prior_count), context_frames=["70", 0],
+                                                context_audio=["70", 1], audio_vae=["21", 0])
+                    if "24" in graph:
+                        graph["24"]["inputs"]["frame_idx"] = prior_count
+                elif bridge:
+                    graph["19"]["inputs"]["clip_index"] = handoff["motion_index"]
+                    if "24" in graph:
+                        graph["24"]["inputs"]["frame_idx"] = context
+                if references or (guided and attempt >= 2):
                     graph = reference_take(graph, segment)
                 candidates.append(graph)
             if checked:
@@ -322,10 +493,13 @@ def render_sequence(manifest, cfg, output, progress):
             for attempt, graph in enumerate(candidates, start=1):
                 clip, receipt, folder = sample_clip(session, graph, output, label, idx,
                                                     idx < len(group["segments"]), progress)
+                record = json.loads(receipt.read_text())
+                if pixels and record.get("used_source_motion") != pixels[2]:
+                    record["used_source_motion"] = pixels[2]
+                    save_json(receipt, record)
                 if not checked:
                     break
                 from native_qa import OCR_REVISION, inspect_take
-                record = json.loads(receipt.read_text())
                 quality = record.get("quality")
                 stale_ocr = (quality and quality.get("visible_words")
                              and quality.get("ocr_revision") != OCR_REVISION)
@@ -335,9 +509,13 @@ def render_sequence(manifest, cfg, output, progress):
                         record["previous_ocr_result"] = quality
                     quality = inspect_take(clip, segment.get("speech_text", ""))
                     quality.update(gold_text_checked=True, ocr_revision=OCR_REVISION)
+                    if cast_version:
+                        record["cast_lock_sha256"] = cast_version
+                        record["identity_references"] = segment.get("identity_references", [])
                     save_json(receipt, dict(record, quality=quality))
                 if quality["status"] == "checked":
                     break
+                progress.retake(label, segment.get("id", label), quality["reason"])
                 print(f'{label}: attempt {attempt} rejected: {quality["reason"]}', flush=True)
             else:
                 failures.append(f'{label}: {quality["reason"]}')
@@ -350,6 +528,7 @@ def render_sequence(manifest, cfg, output, progress):
             timeline.append({"group": gid, "segment": idx, "path": str(clip.relative_to(output)),
                              "prompt": segment["prompt"], "sampled_frames": segment["num_frames"],
                              "continues": idx > 1 and not segment.get("cut_in"),
+                             "audio_advance_frames": segment.get("audio_advance_frames", 0),
                              "frames": count, "start_frame": elapsed, "end_frame_exclusive": elapsed + count})
             elapsed += count
             print(f"{label}: {count} rendered frames after trim", flush=True)
@@ -372,7 +551,8 @@ def render_sequence(manifest, cfg, output, progress):
     tmp = output / "visual.partial.mp4"
     if cfg.get("native_audio"):
         from native_media import join_native
-        join_native([(output / row["path"],row["frames"]) for row in timeline], tmp, source_ranges=source_ranges)
+        join_native([(output / row["path"],row["frames"]) for row in timeline], tmp, source_ranges=source_ranges,
+                    audio_advances=[row["audio_advance_frames"] for row in timeline])
     else:
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "1",
                         "-i", str(playlist), "-map", "0:v:0", "-c:v", "copy", "-movflags",

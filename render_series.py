@@ -64,7 +64,8 @@ def sample_episode(manifest, dest, music, output, dialogue_retries):
 
 def render_series(source,episodes,start,end,*,dialogue_retries=0):
     script=read(source/'script.json')['episodes']
-    episodes.mkdir(parents=True,exist_ok=True)
+    if episodes is not None:
+        episodes.mkdir(parents=True,exist_ok=True)
     for ep in script[start-1:end]:
         number=ep['number']
         folder=f'ep{number:02d}'
@@ -93,10 +94,11 @@ def render_series(source,episodes,start,end,*,dialogue_retries=0):
             timeline=read(dest/'timeline.json')
         with track(project/'project.json',dest,'validating','exported',delivery=out):
             validate(out,timeline,lines)
-            for item in [out,out.with_suffix('.srt')]:
-                tmp=episodes/(item.name + '.partial')
-                shutil.copyfile(item,tmp)
-                tmp.replace(episodes/item.name)
+            if episodes is not None:
+                for item in [out,out.with_suffix('.srt')]:
+                    tmp=episodes/(item.name + '.partial')
+                    shutil.copyfile(item,tmp)
+                    tmp.replace(episodes/item.name)
         print(f'EPISODE VERIFIED {number:02d} {title} {timeline["total_frames"]/24:.3f}s',flush=True)
 
 if __name__=='__main__':

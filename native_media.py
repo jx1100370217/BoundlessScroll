@@ -10,21 +10,25 @@ class DialogueMismatch(ValueError):
         super().__init__(f"{shot}: native dialogue differs from the script: {recognized}")
 
 
-def join_native(clips, output, *, source_ranges=None):
+def join_native(clips, output, *, source_ranges=None, audio_advances=None):
     """Each input MP4 has already had both sides of the motion-context overlap removed."""
     from finish_episode import ffmpeg, probe
     if source_ranges is None:
         source_ranges = [(0, frames) for _, frames in clips]
     ranges = list(zip(clips, source_ranges, strict=True))
+    if audio_advances is None:
+        audio_advances = [0] * len(ranges)
     edited = any(start or frames != available for (_, frames), (start, available) in ranges)
     with TemporaryDirectory(dir=output.parent, prefix='.native-join-') as temporary:
         work = Path(temporary)
         entries = []
         total = 0
         with (work/'stereo.pcm').open('wb') as pcm:
-            for i, ((clip, frames), (start, available)) in enumerate(ranges):
+            for i, (((clip, frames), (start, available)), advance) in enumerate(zip(ranges, audio_advances, strict=True)):
                 if not 0 <= start < start + frames <= available:
                     raise ValueError(f'Invalid native picture and sound trim for {clip}')
+                if not isinstance(advance, int) or not 0 <= advance <= 3 or start + advance >= available:
+                    raise ValueError(f'Invalid native sound advance for {clip}')
                 video = work/f'{i:04}.mp4'
                 encoding = ('-vf', f'trim=start_frame={start}:end_frame={start+frames},setpts=PTS-STARTPTS',
                             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '13', '-pix_fmt', 'yuv420p',
@@ -33,7 +37,7 @@ def join_native(clips, output, *, source_ranges=None):
                 sound = probe(clip,'a:0','channels')
                 if sound.get('channels')!=2:
                     raise ValueError(f'Missing native stereo audio at {clip}')
-                audio_trim = (f'aresample=48000,atrim=start_sample={start*2000},asetpts=PTS-STARTPTS,'
+                audio_trim = (f'aresample=48000,atrim=start_sample={(start+advance)*2000},asetpts=PTS-STARTPTS,'
                               f'apad,atrim=end_sample={frames*2000}')
                 subprocess.run(['ffmpeg','-nostdin','-v','error','-i',str(clip),'-map','0:a:0',
                                 '-af',audio_trim,
@@ -85,7 +89,7 @@ def finish_tracks(project, render, output):
             if distance(lazy_pinyin(canonical(text)),lazy_pinyin(canonical(recognized))):
                 raise DialogueMismatch(clip["id"], recognized)
             words=[dict(text=word.word,start=word.start,end=word.end) for s in transcription for word in s.words]
-        offset = slot.get('source_start_frame', 0) / 24
+        offset = (slot.get('source_start_frame', 0) + slot.get('audio_advance_frames', 0)) / 24
         if offset:
             words = [dict(word, start=max(0, word['start']-offset), end=word['end']-offset) for word in words]
         duration=slot['frames']/24;timing=character_times(text,words,duration)

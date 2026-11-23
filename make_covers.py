@@ -6,6 +6,9 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from cast_continuity import read_lock_for_episode
+from package_episode import digest, load
+
 WIDTH, HEIGHT = 1080, 1920
 CROP = (0, 240, 1080, 1680)
 DEFAULT_FONT = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")
@@ -35,7 +38,32 @@ def photograph(path, width, height, focus):
     return picture.crop((left, top, left + width, top + height))
 
 
-def background(row, root):
+def verified_cover_source(row, root, number):
+    if len(row.get("images", [])) != 1 or not row.get("generation_receipt"):
+        raise ValueError(f"第{number}集需要一张使用定版参考生成的完整封面和生成记录")
+    receipt = load(root / row["generation_receipt"])
+    picture = (root / row["images"][0]).resolve()
+    if (receipt.get("episode") != number or receipt.get("kind") != "cover"
+            or receipt.get("entry") != "codex_image" or not receipt.get("entry_verified")
+            or receipt.get("requested_model") != "gpt-image-2.5-sunburst"
+            or receipt.get("actual_model") not in ("unknown", "gpt-image-2.5-sunburst")
+            or receipt.get("sha256") != digest(picture) or not receipt.get("visual_check")):
+        raise ValueError(f"第{number}集封面底图与生图或自检记录不符")
+    version, cast = read_lock_for_episode(9)
+    used = {item["sha256"] for item in receipt["attached"]}
+    if version != receipt.get("cast_lock_sha256") or not receipt.get("cast"):
+        raise ValueError(f"第{number}集封面缺少定版角色参考")
+    for name in receipt["cast"]:
+        actor = cast.get(name)
+        if not actor or actor["face"]["sha256"] not in used:
+            raise ValueError(f"第{number}集封面缺少{name}的定版主参考图")
+        alternates = {ref["sha256"] for ref in actor.get("face_samples", [])} - {actor["face"]["sha256"]}
+        if alternates and not alternates & used:
+            raise ValueError(f"第{number}集封面缺少{name}的侧脸或斜脸定版图")
+    return picture, receipt
+
+
+def background(row, root, *, whole=False):
     paths = [root / name for name in row["images"]]
     focus = row.get("focus", [.5] * len(paths))
     if len(paths) == 2:
@@ -49,10 +77,13 @@ def background(row, root):
     else:
         picture = photograph(paths[0], WIDTH, HEIGHT, focus[0])
     tint = {"warm": (21, 12, 17), "cool": (11, 15, 26), "wine": (29, 10, 19)}[row.get("tone", "warm")]
-    ambient = Image.blend(picture.filter(ImageFilter.GaussianBlur(40)), Image.new("RGB", picture.size, tint), .43)
-    top_blend = Image.new("L", picture.size, 255)
-    top_blend.paste(Image.linear_gradient("L").resize((WIDTH, 112)), (0, 0))
-    ambient.paste(picture, (0, row.get("picture_shift", 118)), top_blend)
+    if whole:
+        ambient = picture
+    else:
+        ambient = Image.blend(picture.filter(ImageFilter.GaussianBlur(40)), Image.new("RGB", picture.size, tint), .43)
+        top_blend = Image.new("L", picture.size, 255)
+        top_blend.paste(Image.linear_gradient("L").resize((WIDTH, 112)), (0, 0))
+        ambient.paste(picture, (0, row.get("picture_shift", 118)), top_blend)
     shade = Image.new("L", (1, HEIGHT))
     shade.putdata([round(241 * min(1, max(0, (y - 728) / 850)) ** .87) for y in range(HEIGHT)])
     ambient.paste(tint, (0, 0), shade.resize(ambient.size))
@@ -88,8 +119,9 @@ def headline(image, text, font, x, top, accent):
 
 
 def compose(row, root, lines, episode, title_font, label_font):
-    canvas = background(row, root)
-    # Title and number sit at the lower edge of the common 3:4 framing.
+    verified_cover_source(row, root, episode["number"])
+    canvas = background(row, root, whole=True)
+    # Keep the episode number on the right, below the headline and away from faces.
     slots = ((84, 1054, 123, 876), (108, 1180, 132, 864), (77, 1311, 184, 925))
     rectangles = []
     for idx, (value, (x, top, size, max_width)) in enumerate(zip(lines, slots[-len(lines):])):
@@ -97,14 +129,14 @@ def compose(row, root, lines, episode, title_font, label_font):
         rectangles.append(headline(canvas, value, chosen, x, top, idx == len(lines) - 1))
     draw = ImageDraw.Draw(canvas)
     badge = f'第{episode["number"]}集'
-    font = face(label_font, 62)
-    left, top = 83, 1536
+    font = face(label_font, 68)
     width = round(font.getlength(badge)) + 57
-    draw.rounded_rectangle((left, top, left + width, top + 88), radius=15,
+    left, top = WIDTH - 83 - width, rectangles[-1][3] + 18
+    draw.rounded_rectangle((left, top, left + width, top + 96), radius=15,
                            fill=(134, 26, 42), outline=(224, 145, 90), width=2)
-    draw.text((left + width / 2, top + 42), badge, font=font, fill=(255, 247, 231),
+    draw.text((left + width / 2, top + 46), badge, font=font, fill=(255, 247, 231),
               anchor="mm", stroke_width=1, stroke_fill=(134, 26, 42))
-    rectangles.append((left, top, left + width, top + 88))
+    rectangles.append((left, top, left + width, top + 96))
     if any(not (CROP[0] < a < c < CROP[2] and CROP[1] < b < d < CROP[3])
            for a, b, c, d in rectangles):
         raise ValueError(f"{badge} cover lettering fell outside the common crop")
@@ -171,6 +203,8 @@ def main():
         receipt = {"episode": number, "title": manifest["title"], "title_lines": lines, "label": label,
                    "source_kind": row["source_kind"], "sources": row["images"],
                    "cover_3x4": save(cover.crop(CROP), "3x4"), "cover_9x16": save(cover, "9x16")}
+        if row.get("generation_receipt"):
+            receipt["generation_receipt"] = row["generation_receipt"]
         if "release_copy" in row:
             receipt["release_copy"] = save_release_copy(out, image_name, manifest["title"], label, row["release_copy"],
                                                         ai_generated=manifest.get("ai_generated", False))

@@ -3,6 +3,7 @@
 const states = {
   planned: '待生成', queued: '已排队', running: '生成中', rendered: '已生成',
   reviewed: '已复核', failed: '生成失败', receipt: '等待生成结果', offline: '等待连接 ComfyUI',
+  needs_review: '待复核', included: '已入审片版', paused: '已暂停',
 };
 const byId = (id) => document.getElementById(id);
 const select = byId('episode');
@@ -128,7 +129,7 @@ function videoFor(url) {
   return video;
 }
 
-function drawFilm(shots, fps, current, length) {
+function drawFilm(shots, fps, current, length, original) {
   const offset = film.scrollLeft;
   const cards = shots.map((shot) => {
     const card = make('article', 'shot');
@@ -173,7 +174,9 @@ function drawFilm(shots, fps, current, length) {
     if (shot.text) card.append(make('p', 'shot-text', shot.text));
     return card;
   });
-  byId('shot-count').textContent = shots.length ? `${shots.length} 个镜头 · ${timecode(length, true)}` : '';
+  byId('shot-count').textContent = shots.length
+    ? `${original ? '初版 · ' : ''}${shots.length} 个镜头 · ${timecode(length, true)}`
+    : '';
   film.parentElement.hidden = !shots.length;
   let empty = byId('storyboard-empty');
   if (!shots.length && !empty) {
@@ -194,7 +197,7 @@ function drawRender(render, fps, length) {
     host.replaceChildren(make('p', 'empty-state', '等待导出视频。'));
     return;
   }
-  const info = [render.verified ? '原生 1080p · 已验收' : render.preview ? '拼接预览' : '待验收'];
+  const info = [render.edition || (render.verified ? '原生 1080p · 已验收' : render.preview ? '拼接预览' : '待验收')];
   if (render.geometry) info.push(render.geometry.join('×'));
   info.push(`${fps} fps`, timecode(length, true));
   byId('render-info').textContent = info.join(' · ');
@@ -227,6 +230,35 @@ function drawRecords(records) {
     return card;
   });
   byId('record-list').replaceChildren(...(items.length ? items : [make('p', 'empty-state', '暂无制作记录。')]));
+}
+
+function drawRetakes(retakes, fps) {
+  byId('retakes').hidden = !retakes.length;
+  const checked = retakes.filter((shot) => ['reviewed', 'included'].includes(shot.state)).length;
+  byId('retake-count').textContent = `${checked} / ${retakes.length} 已复核`;
+  byId('retake-list').replaceChildren(...retakes.map((shot) => {
+    const row = make('li', 'retake');
+    const header = make('div', 'retake-header');
+    const state = make('span', 'shot-state', states[shot.state]);
+    state.dataset.state = shot.state;
+    header.append(make('h3', '', shot.title), state);
+    row.append(header);
+    if (shot.original_start != null) row.append(make('p', 'meta', `初版 ${timecode(shot.original_start, true)}`));
+    row.append(make('p', 'retake-reason', shot.reason));
+    if (shot.video) {
+      const preview = make('button', 'retake-preview', '▶ 预览补拍');
+      preview.type = 'button';
+      preview.setAttribute('aria-label', `预览补拍 ${shot.title}`);
+      preview.addEventListener('click', () => {
+        const body = document.createDocumentFragment();
+        const range = shot.source_range?.map((frame) => (frame / fps).toFixed(3)).join(',');
+        body.append(videoFor(range ? `${shot.video}#t=${range}` : shot.video), make('p', '', shot.reason));
+        openDetail(shot.title, body);
+      });
+      row.append(preview);
+    }
+    return row;
+  }));
 }
 
 function highlightEvent(scroll) {
@@ -304,16 +336,18 @@ function draw(data) {
   engine.dataset.online = String(data.online);
   const meta = byId('project-meta');
   meta.hidden = !data.shots.length;
-  meta.textContent = `${data.shots.length} 个镜头 · ${timecode(data.seconds, true)}`;
+  meta.textContent = `${data.shot_count} 个镜头 · ${timecode(data.seconds, true)}`;
   byId('updated').textContent = data.updated ? dateTime.format(data.updated * 1000) : '';
   byId('details').hidden = false;
   change('stages', data.stages, () => drawStages(data.stages));
   change('script', [title, data.scenes, data.seconds, data.render.verified], () =>
     drawScript(title, data.scenes, data.seconds, data.render.verified));
-  change('film', [data.shots, data.fps, data.current, data.seconds], () =>
-    drawFilm(data.shots, data.fps, data.current, data.seconds));
+  const original = data.storyboard_seconds !== data.seconds;
+  change('film', [data.shots, data.fps, data.current, data.storyboard_seconds, original], () =>
+    drawFilm(data.shots, data.fps, data.current, data.storyboard_seconds, original));
   change('render', [data.render, data.fps, data.seconds], () => drawRender(data.render, data.fps, data.seconds));
   change('records', data.records, () => drawRecords(data.records));
+  change('retakes', [data.retakes, data.fps], () => drawRetakes(data.retakes, data.fps));
   change('events', data.events, () => drawHistory(data.events));
 }
 

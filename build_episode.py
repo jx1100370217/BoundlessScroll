@@ -6,7 +6,10 @@ import math
 import shutil
 from PIL import Image, ImageOps
 
+from cast_continuity import CAST_LOCK, expand, for_segment, install_references, read_lock_for_episode, verify_asset
+from cast_guides import guide_signature
 from finish_episode import character_times
+from package_episode import digest
 
 FPS = 24
 CONTEXT = 22
@@ -132,7 +135,35 @@ def prepare_keyframes(art_dir, directory, names, setup, preparation):
 def compile_episode(source, number, destination):
     name=f'ep{number:02d}'
     art_dir=source/'art'/name
-    artwork=read(art_dir/'index.json')
+    reviewed_art = CAST_LOCK.parent / name
+    storyboard = reviewed_art / 'storyboard.json'
+    storyboard_sha = None
+    if storyboard.is_file():
+        art_dir = reviewed_art
+        artwork = read(storyboard)
+        storyboard_sha = digest(storyboard)
+        if any(not run.get('blocking_en') for run in artwork['runs']):
+            raise ValueError(f'{name}: reviewed camera setups need blocking and eyelines')
+        for sample in artwork['frame_sources'].values():
+            verify_asset(CAST_LOCK.parent, sample)
+    else:
+        reference_dir = CAST_LOCK.parent / 'reference-bank-ep10-25' / '4K' / '分镜' / name
+        reference_manifest = reference_dir / 'asset_manifest.json'
+        if 10 <= number <= 25 and reference_manifest.is_file():
+            references = read(reference_manifest)
+            if references['episode'] != number or references['status'] != 'reference_ready':
+                raise ValueError(f'{name}: reference artwork does not match the episode')
+            for sample in references['assets']:
+                picture = verify_asset(reference_dir, {'file': sample['master'], 'sha256': sample['master_sha256']})
+                if picture.parent != reference_dir.resolve():
+                    raise ValueError(f'{name}: reference artwork must belong to this episode')
+            art_dir = reference_dir
+        artwork = read(art_dir / 'index.json')
+        if art_dir == reference_dir:
+            verified_names = {Path(sample['master']).name for sample in references['assets']}
+            storyboard_names = {Path(shot['file']).name for shot in artwork['shots']}
+            if verified_names != storyboard_names:
+                raise ValueError(f'{name}: storyboard and reference artwork differ')
     voice=source/'voice'/name
     lines=read(voice/'index.json')
     by_id={row['id']:row for row in lines}
@@ -149,6 +180,19 @@ def compile_episode(source, number, destination):
     shutil.copytree(voice,destination/'voice',dirs_exist_ok=True)
     image_preparation = []
     write(destination/'scene-script.json', episode)
+    cast_version = None
+    cast = {}
+    guide_dir = reviewed_art / 'dialogue-guides'
+    guide_records = read(guide_dir / 'index.json') if (guide_dir / 'index.json').is_file() else {}
+    if number >= 3 and CAST_LOCK.is_file():
+        cast_version, actors = read_lock_for_episode(number)
+        names = [line['speaker'] for line in lines]
+        for run in artwork['runs']:
+            names.extend(run['characters'])
+            for beat in run.get('camera_beats', []):
+                names.extend(beat.get('characters', []))
+        names = expand(names)
+        cast = install_references(destination, names, actors)
     groups=[]
     for idx,run in enumerate(artwork['runs'],1):
         setup=f'E{number:02d}C{idx:02d}'
@@ -205,6 +249,8 @@ def compile_episode(source, number, destination):
                 if speakers:
                     action += (' The timed Mandarin speech is performed once in this order: '
                                + ' then '.join(speakers) + '. Only the active speaker articulates the words.')
+            if blocking := beat.get('blocking_en', run.get('blocking_en')):
+                action = f'{blocking} {action}'
             sound = beat.get('soundscape_en', 'Natural location sounds, distinct close voices and soft room tone.')
             segment = dict(id=shot_id, prompt=format_prompt(action, count, open_tail, sound), num_frames=count,
                            dialogue_parts=chunk, keyframes=['frames/' + p.name for p in (head, head if open_tail else endpoint)])
@@ -216,22 +262,59 @@ def compile_episode(source, number, destination):
                 segment['seed'] = beat['seed']
             if beat.get('crowd_regions'):
                 segment['crowd_regions'] = beat['crowd_regions']
+            if advance := beat.get('audio_advance_frames'):
+                segment['audio_advance_frames'] = advance
             if anchor := beat.get('motion_anchor'):
                 if not overhead < anchor['frame'] < count-1:
                     raise ValueError(f'{shot_id}: action anchor must be inside the sampled action')
                 picture = next((f for f,n in zip(files,run['frames']) if n == anchor['image']),None)
                 if picture is None:
-                    raise ValueError(f'{shot_id}: action anchor must name one of the camera setup pictures')
+                    picture, _ = prepare_keyframes(art_dir, frames, [anchor['image']] * 2,
+                                                   shot_id + '-action', image_preparation)
                 segment['motion_anchor'] = dict(anchor, image='frames/'+picture.name)
             if chunk:
                 segment['speech_text'] = ''.join(phrases)
                 guide = Path('guides') / (shot_id + '.wav')
-                write_voice_guide(voice, by_id, chunk, count, continuing, destination / guide)
                 segment['guide_audio'] = str(guide)
+                if cast:
+                    segment['guide_lines'] = [
+                        {'text': phrase, 'speakers': expand([by_id[part['id']]['speaker']])}
+                        for part, phrase in zip(chunk, phrases) if phrase
+                    ]
+                locked = guide_records.get(shot_id)
+                if cast and locked and locked['signature'] == guide_signature(segment, overhead, cast_version):
+                    (destination / guide).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(verify_asset(guide_dir, locked), destination / guide)
+                    segment['guide_audio_sha256'] = locked['sha256']
+                else:
+                    write_voice_guide(voice, by_id, chunk, count, continuing, destination / guide)
+            if cast:
+                segment['identity_references'] = for_segment(
+                    beat.get('characters', run['characters']),
+                    [by_id[part['id']]['speaker'] for part in chunk], cast)
             segs.append(segment)
         groups.append({'frames': ['frames/' + file for file in chain], 'segments': segs})
     cfg=dict(native_audio=True,check_native_shots=True,check_motion=True,width=1088,height=1920,fps=FPS,steps=8,context_length=CONTEXT,seed=30000+100*number,
              master_prompt='Photorealistic live-action contemporary Chinese vertical drama. Match the anchor faces, wardrobe and location. Keep the on-camera performers and spatial continuity consistent in a single uninterrupted shot. Preserve a clean photographic frame.',groups=groups)
+    if cast_version:
+        cfg['cast_lock_sha256'] = cast_version
+    if number >= 9:
+        cfg['episode'] = number
+    if storyboard_sha:
+        cfg['storyboard_sha256'] = storyboard_sha
+    from episode_handoff import previous_ending, requires_previous_ending, save_ending_motion, save_ending_reference
+    if requires_previous_ending(number):
+        previous = Path(__file__).resolve().parent / 'renders' / f'ep{number-1:02}'
+        ending = previous_ending(previous)
+        previous_frame = 'frames/previous-ending.png'
+        cfg['cross_episode'] = save_ending_reference(ending, destination / previous_frame)
+        if number >= 10:
+            cfg['cross_episode']['motion_context'] = save_ending_motion(previous, ending, destination)
+        groups[0]['frames'][0] = previous_frame
+        first_shot = groups[0]['segments'][0]
+        first_shot['keyframes'][0] = previous_frame
+        if first_shot.get('open_tail'):
+            first_shot['keyframes'][1] = previous_frame
     artwork['frame_preparation'] = image_preparation
     write(destination/'storyboard.json', artwork)
     write(destination/'project.json',cfg)

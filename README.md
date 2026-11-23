@@ -144,7 +144,7 @@ export COMFYUI_MODELS_DIR="$COMFYUI_DIR/models"
 ### 可选模型与其用途
 
 - **Ref2VA 和 Pika H3 Flex** 用于人物图、音色和首尾帧混合引导。仍使用同一套 Qwen3-VL 和音视频 VAE。在第 6 节按需安装。
-- **ChatGPT Images 2.5 Sunburst** 是制作样片采用的关键帧生图路线。已有 `novel-h3-studio` 的操作者可以通过 `make_keyframes.py <image-plan.json> --studio /你的/novel-h3-studio` 复用其已登录的 `codex_image` 工具。入门样例直接使用仓库中的静物图，自己的镜头也可使用本地图片。[ChatGPT Images 2.5](https://openai.com/index/introducing-chatgpt-images-2-5/)
+- **本机 Codex CLI 生图**是本仓库参考图和关键帧的默认来源。先用 `codex login status` 确认已用 ChatGPT 登录，再执行 `python make_keyframes.py <image-plan.json> --studio /你的/novel-h3-studio`。脚本通过 `codex_image` 调用内置 `image_gen`，为每张新图保存调用入口、原生尺寸和 SHA-256。订阅端未披露的图像型号记为未知。入门样例直接使用仓库中的静物图，自己的镜头也可使用本地图片。
 - **Qwen3-TTS 12Hz 1.7B VoiceDesign / Base** 可分别制作参考声线和时序引导 WAV。按 Qwen 的安装说明配置环境和下载权重，或录一条自己的引导音频。听到的成片对白来自 H3 音频 VAE。[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) · [VoiceDesign 权重](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) · [Base 权重](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base)
 - **faster-whisper-large-v3-turbo** 用于复核中文台词和提取字幕词时间戳，制作样片另外用 small 模型复核了部分片段。第 5 节提供安装和运行命令。[large-v3-turbo 权重](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo) · [small 权重](https://huggingface.co/Systran/faster-whisper-small)
 - **Real-ESRGAN x4plus、SyncNet 和 YuNet** 是样片的可选辅助工具。Real-ESRGAN 用于准备部分关键帧静图，SyncNet 和 YuNet 分别用于成片的唇音时差测量和人脸定位。相应权重和使用方式在原作者项目中提供。首次跑通时，用播放器逐镜检查也可以验收。[Real-ESRGAN x4plus](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth) · [SyncNet 与权重获取](https://github.com/joonson/syncnet_python) · [YuNet 模型与示例](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)
@@ -263,7 +263,7 @@ install -m 0644   "$SCROLL_HOME/pika-download/comfy/loras/pika_h3_flex_ref2va_co
 
 分集后期使用已完成的 1080p 成片作为底片。`package_episode.py` 从 `nameCards` 和 `timeCards` 读取名牌与时间字卡，按镜头标识、偏移和持续时间排版，保留对白字幕。时间字卡仅用于剧本明确的大幅时间跳跃，文案如「三年后」。脚本根据完整分集剧本判断剧终，在其他集的最后一个镜头以大号毛笔字单列竖排「未完待续」，并核对输出帧数及 H3 音频包。审片版应另存，画面和字幕经复核后再发布。
 
-`make_covers.py` 根据封面计划的剧名、分行和本集画面导出 1080×1440 与 1080×1920。完整标题与集数位于两种规格的共同安全区。可用 `--title-font` 或计划的 `title_font` 指定[思源黑体特黑](https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Black.otf)。用第 4 步的 Python 安装 Pillow。片中毛笔字沿用 `MaShanZheng.ttf`。
+用定版人脸图作为 `codex_image` 的实际输入，按本集情节生成完整封面底图。第 9 集起，`images` 只填一张整图，`generation_receipt` 填生图和人物自检记录。`make_covers.py` 核对底图与定版参考的校验值，再排剧名和集数，导出 1080×1440 与 1080×1920。可用 `--episode` 处理已通过底图自检的分集。完整标题与集数位于两种规格的共同安全区。可用 `--title-font` 或计划的 `title_font` 指定[思源黑体特黑](https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Black.otf)。用第 4 步的 Python 安装 Pillow。片中毛笔字沿用 `MaShanZheng.ttf`。
 
 封面计划中每集的 `release_copy` 写入 `hook` 和 `topics`。导出时在 `发布文案/` 同步保存 UTF-8 文本，包含完整剧名、集数、本集看点与话题。计划设置 `"ai_generated": true` 时，文案会带上「内容由AI生成」。
 

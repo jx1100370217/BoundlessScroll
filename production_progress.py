@@ -31,6 +31,8 @@ class ProductionProgress:
         if (fresh and previous.get("manifest") == manifest and previous.get("phase") == "planned"
                 and previous.get("pid") == os.getpid()):
             self.data["events"] = previous.get("events", [])
+        if fresh and previous.get("manifest") == manifest and previous.get("retakes"):
+            self.data["retakes"] = previous["retakes"]
         self.data.update(manifest=manifest, output=str(output.resolve()), pid=os.getpid(),
                          started=time.time())
         if engine:
@@ -63,6 +65,10 @@ class ProductionProgress:
 
     def select(self, shot, receipt):
         self.data.setdefault("receipts", {})[shot] = str(receipt.resolve())
+        self.update("sampling", current_shot=shot)
+
+    def retake(self, shot, title, reason):
+        self.data.setdefault("retakes", {})[shot] = {"id": shot, "title": title, "reason": reason}
         self.update("sampling", current_shot=shot)
 
 
