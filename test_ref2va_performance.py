@@ -44,6 +44,28 @@ class ReferenceOnlyTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self.graph(conditioning_mode='reference_only', reference_prompt='two actors', **extra)
 
+    def test_blender_keeps_actor_motion_in_separate_reference_slot(self):
+        actor = dict(name='actor', face={'file': 'face.png'}, motion={'file': 'face-motion.mp4'}, speaking=False)
+        rehearsal = dict(file='blocking.mp4', role_en='Light grey is the actor beside the counter.')
+        graph = self.graph(identity_references=[actor], performance_motion_reference=rehearsal)
+        refs = graph['8']['inputs']
+        self.assertEqual(refs['ref_videos.ref_video_0'], ['101', 0])
+        self.assertEqual(graph['100']['inputs']['file'], 'face-motion.mp4')
+        self.assertEqual(refs['ref_videos.ref_video_1'], ['103', 0])
+        self.assertEqual(graph['102']['inputs']['file'], 'blocking.mp4')
+        self.assertIn('<Video 2> is the silent Blender rehearsal.', refs['prompt'])
+        self.assertNotIn('ref_videos.ref_video_2', refs)
+        self.assertEqual(graph['17']['inputs']['audio'], ['16', 1])
+
+    def test_blender_alone_uses_ref2va_and_preserves_native_audio(self):
+        graph = self.graph(identity_references=[], native_sound_reference=None, guide_audio=None,
+                           performance_motion_reference=dict(file='empty-set.mp4', role_en='Empty room dolly.'))
+        refs = graph['8']['inputs']
+        self.assertEqual(refs['ref_videos.ref_video_0'], ['101', 0])
+        self.assertIn('<Video 1> is the silent Blender rehearsal.', refs['prompt'])
+        self.assertNotIn('<Audio 1>', refs['prompt'])
+        self.assertEqual(graph['17']['inputs']['audio'], ['16', 1])
+
 
 if __name__ == '__main__':
     unittest.main()

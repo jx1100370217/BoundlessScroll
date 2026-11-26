@@ -198,6 +198,12 @@ ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,nb_fr
 
 发现冲突时运行 `python reference_review.py reject examples/ep11/project.json --file 参考图路径 --reason "具体问题"`，随正确的定版图整张重生，保存原图和生成回执。替换后重新运行 `prepare` 并逐图复核。新版本若换了路径，在原退用记录的 `replacement` 填入新图绝对路径。最后运行 `python reference_review.py check examples/ep11/project.json`。工作台显示预审进度，采样入口会核对实际图像文件、退用记录与上传的图片。
 
+### 逐镜 Blender 白模
+
+有集号的分集采样要求每镜绑定一段已复核的 Blender 无声视频。把工程、24 fps MP4 和复核记录放进分集项目的 `previs/<镜号>/`。编译器读取同目录的 `reference.json`，其中记录角色对应 `role_en`、机位 `camera`、动作节拍 `beats`、接点 `continuity`、正速和慢放的验收结果，以及从项目根目录相对寻址的 `source`、`video`、各自的 SHA-256 和帧数。按镜头采样的 `17n+5` 帧对齐。
+
+采样时核验文件与复核记录，再把对应的视频实际接入 Ref2VA。定版图和声线继续指导真人画面和对白。跨集首镜同时使用前集采用的实际尾段及同期声。
+
 ### 关键帧与连续机位
 
 1. 准备两张或更多图片，按 `01.png`、`02.png`、`03.png` 排列。同角色和同机位保持相同的造型、光源、视线和物体位置。

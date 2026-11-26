@@ -12,7 +12,7 @@ import time
 import requests
 
 from production_progress import read_json, track
-from reference_review import require_review
+from reference_review import episode_number, require_review
 
 
 BASE = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
@@ -91,6 +91,8 @@ def build_graph(cfg, segment, first, last, folder, index, seed, previous_folder)
         graph["19"] = node("MiniMaxH3MotionContextLoadLatent", latent_path=previous_folder,
                            clip_index=index - 1)
         graph["9"]["inputs"]["context_latent"] = ["19", 0]
+        if cfg.get("native_audio") and segment.get("performance_motion_reference"):
+            graph["9"]["inputs"]["audio_context_length"] = cfg.get("context_length", 22)
     graph["20"] = node("MiniMaxH3MotionContextSaveLatent", latent=["14", 0],
                        filename_prefix=f"{folder}/clip", clip_index=index)
     return graph
@@ -133,6 +135,13 @@ def reference_take(graph, segment):
             retention.append("Use <Audio 1> for the words and timing.")
     sound_index = int(bool(audio))
     motion_index = 0
+
+    def attach_video(index, file):
+        video_node, frames_node = str(100 + index * 2), str(101 + index * 2)
+        graph[video_node] = node("LoadVideo", file=file)
+        graph[frames_node] = node("GetVideoComponents", video=[video_node, 0])
+        reference_inputs[f"ref_videos.ref_video_{index}"] = [frames_node, 0]
+
     for idx, role in enumerate(identities, 1):
         image_node = str(40 + idx)
         graph[image_node] = node("LoadImage", image=role["face"]["file"])
@@ -140,10 +149,7 @@ def reference_take(graph, segment):
         subjects.append(f'<Picture {idx + 1}> is the established face of {role["name"]}.')
         retention.append(f'Keep {role["name"]} recognizable as <Picture {idx + 1}> in every frame.')
         if motion := role.get("motion"):
-            video_node, frames_node = str(100 + motion_index * 2), str(101 + motion_index * 2)
-            graph[video_node] = node("LoadVideo", file=motion["file"])
-            graph[frames_node] = node("GetVideoComponents", video=[video_node, 0])
-            reference_inputs[f"ref_videos.ref_video_{motion_index}"] = [frames_node, 0]
+            attach_video(motion_index, motion["file"])
             motion_index += 1
             subjects.append(f'<Video {motion_index}> shows the approved facial motion of {role["name"]}.')
             retention.append(f'Preserve the face in <Video {motion_index}> through turns and speech in the present scene.')
@@ -156,7 +162,7 @@ def reference_take(graph, segment):
             sound_index += 1
             subjects.append(f'<Audio {sound_index}> is the established speaking voice of {role["name"]}.')
             retention.append(f'Keep {role["name"]} speaking in the same vocal identity as <Audio {sound_index}>.')
-    if not identities and not segment.get("native_sound_reference"):
+    if not identities and audio and not segment.get("native_sound_reference"):
         subjects = ["<Picture 1> is the first composition and scene-identity reference. "
                     "<Audio 1> carries the target voice and timing."]
         retention = ["Keep the positions, people, clothing and props of <Picture 1>.",
@@ -167,12 +173,34 @@ def reference_take(graph, segment):
         reference_inputs[f"ref_images.ref_image_{idx}"] = [image_node, 0]
         subjects.append(f'<Picture {idx + 1}> shows {ref["role"]}.')
         retention.append(f'Use <Picture {idx + 1}> for that subject detail.')
+    rehearsal = segment.get("performance_motion_reference")
+    if rehearsal:
+        if motion_index >= 3:
+            raise ValueError("H3 视频参考槽不足，须为本镜白模预留一个")
+        soundscape = soundscape.split("\n\nnon_diegetic_music:", 1)[0]
+        attach_video(motion_index, rehearsal["file"])
+        video = f"<Video {motion_index + 1}>"
+        rehearsal_definition = f'{video} is the silent Blender rehearsal. {rehearsal["role_en"]}'
+        rehearsal_retention = (f"{video}: partially_preserved - follow its blocking, weight shifts, timing and camera. "
+                              "Keep the live-action faces, clothes, lighting and objects from the supplied picture references.")
+        subjects.append(rehearsal_definition)
+        retention.append(rehearsal_retention)
     delivery = f" Heard aloud in the scene: <d>[Chinese] {speech}</d>" if speech else ""
+    pixel_context = graph["9"]["inputs"].get("context_frames")
+    if rehearsal:
+        tasks = ["keyframe completion", "reference generation"]
+        if pixel_context:
+            tasks.append("video continuation")
+        if audio or pixel_context:
+            tasks.append("audio reference")
+        summary = f'summary: [{" + ".join(tasks)}] Follow the movement of {video} in the established live-action scene.'
+    elif segment.get("open_tail"):
+        summary = "summary: [keyframe completion + audio reference] Carry the action forward from the opening reference."
+    else:
+        summary = "summary: Continue from the opening and closing guides as a single live-action scene."
     prompt = (
         "subject_definitions:\n" + "\n".join(subjects) + "\n\n"
-        + ("summary: [keyframe completion + audio reference] Carry the action forward from the opening reference.\n\n"
-           if segment.get("open_tail") else
-           "summary: Continue from the opening and closing guides as a single live-action scene.\n\n") +
+        + summary + "\n\n" +
         "retention_analysis: " + " ".join(retention) + "\n\n" +
         f"detailed_description: {action.strip()}{delivery}\n\n"
         f"overall_soundscape: {soundscape.strip()}"
@@ -184,8 +212,17 @@ def reference_take(graph, segment):
                       prompt=prompt, width=source["width"], height=source["height"],
                       length=source["length"], ref_image_size="match",
                       **reference_inputs)
+    if rehearsal:
+        graph["8"]["inputs"]["prompt"] += "\n\nnon_diegetic_music: N/A"
     if unlocked:
-        graph['8']['inputs']['prompt'] = segment['reference_prompt']
+        custom = segment['reference_prompt']
+        if rehearsal:
+            if not all(heading in custom for heading in ('\n\nsummary:', '\n\ndetailed_description:')):
+                raise ValueError("带白模的纯参考提示词须明确划分 Ref2VA 段落")
+            custom = custom.replace('\n\nsummary:', f'\n{rehearsal_definition}\n\nsummary:', 1)
+            custom = custom.replace('\n\ndetailed_description:',
+                                    f'\n{rehearsal_retention}\n\ndetailed_description:', 1)
+        graph['8']['inputs']['prompt'] = custom
         graph.pop('7')  # Picture 1 remains a semantic scene reference, not a timed pixel guide.
         if not speech and not segment.get('lock_native_ambience'):
             graph.pop('24', None)  # Can guide ambience independently without pinning any picture.
@@ -200,9 +237,10 @@ def reference_take(graph, segment):
             graph['12'] = node('ManualSigmas', sigmas=','.join(format(s, '.10g') for s in sigmas))
         return graph
     guide = ["8", 0]
-    if "19" not in graph or not identities:
+    if "19" not in graph or not identities or (rehearsal and pixel_context):
+        start = int(graph["9"]["inputs"]["context_length"]) if rehearsal and pixel_context else 0
         graph["27"] = node("MiniMaxH3AddGuide", positive=guide, latent=["8", 1], vae=["3", 0],
-                           image=["6", 0], frame_idx=0)
+                           image=["6", 0], frame_idx=start)
         guide = ["27", 0]
     if not segment.get("open_tail"):
         graph["28"] = node("MiniMaxH3AddGuide", positive=guide, latent=["8", 1], vae=["3", 0],
@@ -256,6 +294,11 @@ def prepare_segment(session, folder, segment, uploads):
             extra.append(dict(profile, role=f'the approved alternate facial view of {role["name"]}'))
     if extra:
         segment["supplementary_references"] = [dict(ref, file=send(ref["file"])) for ref in extra]
+    if rehearsal := segment.get("performance_motion_reference"):
+        uploaded = send(rehearsal["file"])
+        if Path(uploaded).stem != rehearsal["sha256"]:
+            raise ValueError(f'上传的白模文件与本镜的 SHA-256 不符 {rehearsal["file"]}')
+        segment["performance_motion_reference"] = dict(rehearsal, file=uploaded)
     if anchor := segment.get("motion_anchor"):
         segment["motion_anchor"] = dict(anchor, image=send(anchor["image"]))
     if anchors := segment.get("motion_anchors"):
@@ -438,8 +481,14 @@ def verify_cast_inputs(manifest, cfg):
 
 
 def render_sequence(manifest, cfg, output, progress):
+    from performance_direction import require_performance_reference
+
     require_review(manifest, cfg)
     verify_cast_inputs(manifest, cfg)
+    if episode_number(manifest, cfg) is not None:
+        for group in cfg["groups"]:
+            for shot in group["segments"]:
+                require_performance_reference(manifest.parent, shot)
     cast_version = cfg.get("cast_lock_sha256")
     context = cfg.get("context_length", 22)
     if cfg.get("fps", 24) != 24 or context not in (5, 22, 39, 56):
@@ -517,6 +566,7 @@ def render_sequence(manifest, cfg, output, progress):
                 if pause and pause["start"] <= int(episode[2:]) <= pause["end"]:
                     raise RuntimeError(f"{episode}: production is paused")
             label = f"g{gid:03}-s{idx:03}"
+            rehearsal = segment.get("performance_motion_reference")
             if segment.get("cut_in"):
                 previous_folder = None
             bridge = opening_motion if gid == 1 and idx == 1 else None
@@ -558,7 +608,7 @@ def render_sequence(manifest, cfg, output, progress):
                     graph["19"]["inputs"]["clip_index"] = handoff["motion_index"]
                     if "24" in graph:
                         graph["24"]["inputs"]["frame_idx"] = context
-                if references or segment.get('conditioning_mode') == 'reference_only' or (guided and attempt >= 2):
+                if rehearsal or references or segment.get('conditioning_mode') == 'reference_only' or (guided and attempt >= 2):
                     graph = reference_take(graph, segment)
                 candidates.append(graph)
             if checked:
@@ -570,6 +620,9 @@ def render_sequence(manifest, cfg, output, progress):
                 record = json.loads(receipt.read_text())
                 if pixels and record.get("used_source_motion") != pixels[2]:
                     record["used_source_motion"] = pixels[2]
+                    save_json(receipt, record)
+                if rehearsal and record.get("performance_motion_reference") != rehearsal:
+                    record["performance_motion_reference"] = rehearsal
                     save_json(receipt, record)
                 if not checked:
                     break

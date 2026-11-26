@@ -1,6 +1,6 @@
 """Compile a filmed episode from ordered camera setups and timed dialogue."""
 from pathlib import Path
-from performance_direction import action_description
+from performance_direction import action_description, load_performance_reference
 import argparse
 import json
 import math
@@ -309,6 +309,8 @@ def compile_episode(source, number, destination):
                 segment['identity_references'] = for_segment(
                     beat.get('characters', run['characters']),
                     [by_id[part['id']]['speaker'] for part in chunk], cast)
+            if rehearsal := load_performance_reference(destination, segment):
+                segment['performance_motion_reference'] = rehearsal
             segs.append(segment)
         groups.append({'frames': ['frames/' + file for file in chain], 'segments': segs})
     cfg=dict(native_audio=True,check_native_shots=True,check_motion=True,width=1088,height=1920,fps=FPS,steps=8,context_length=CONTEXT,seed=30000+100*number,
