@@ -1,5 +1,6 @@
 """Compile a filmed episode from ordered camera setups and timed dialogue."""
 from pathlib import Path
+from performance_direction import action_description
 import argparse
 import json
 import math
@@ -251,9 +252,14 @@ def compile_episode(source, number, destination):
                                + ' then '.join(speakers) + '. Only the active speaker articulates the words.')
             if blocking := beat.get('blocking_en', run.get('blocking_en')):
                 action = f'{blocking} {action}'
+            action_beats = beat.get('action_beats')
+            if action_beats is not None:
+                action += '\n' + action_description(action_beats, count, shot_id)
             sound = beat.get('soundscape_en', 'Natural location sounds, distinct close voices and soft room tone.')
             segment = dict(id=shot_id, prompt=format_prompt(action, count, open_tail, sound), num_frames=count,
                            dialogue_parts=chunk, keyframes=['frames/' + p.name for p in (head, head if open_tail else endpoint)])
+            if action_beats is not None:
+                segment['action_beats'] = action_beats
             if open_tail:
                 segment['open_tail'] = True
             if cut_in:
@@ -264,14 +270,25 @@ def compile_episode(source, number, destination):
                 segment['crowd_regions'] = beat['crowd_regions']
             if advance := beat.get('audio_advance_frames'):
                 segment['audio_advance_frames'] = advance
+            anchors = list(beat.get('motion_anchors', ()))
             if anchor := beat.get('motion_anchor'):
-                if not overhead < anchor['frame'] < count-1:
-                    raise ValueError(f'{shot_id}: action anchor must be inside the sampled action')
+                anchors.insert(0, anchor)
+            prepared_anchors = []
+            previous_frame = overhead
+            for index, anchor in enumerate(anchors):
+                if not previous_frame < anchor['frame'] < count-1:
+                    raise ValueError(f'{shot_id}: action anchors must be in order inside the sampled action')
+                previous_frame = anchor['frame']
                 picture = next((f for f,n in zip(files,run['frames']) if n == anchor['image']),None)
                 if picture is None:
                     picture, _ = prepare_keyframes(art_dir, frames, [anchor['image']] * 2,
-                                                   shot_id + '-action', image_preparation)
-                segment['motion_anchor'] = dict(anchor, image='frames/'+picture.name)
+                                                   shot_id + (f'-action-{index+1}' if len(anchors)>1 else '-action'),
+                                                   image_preparation)
+                prepared_anchors.append(dict(anchor, image='frames/'+picture.name))
+            if len(prepared_anchors) == 1:
+                segment['motion_anchor'] = prepared_anchors[0]
+            elif prepared_anchors:
+                segment['motion_anchors'] = prepared_anchors
             if chunk:
                 segment['speech_text'] = ''.join(phrases)
                 guide = Path('guides') / (shot_id + '.wav')

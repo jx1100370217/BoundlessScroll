@@ -11,6 +11,7 @@
 - **从图片到原声音画**。用 FL2VA 给出首尾帧，H3 同次采样生成视频和立体声。
 - **接着上一段拍**。相邻镜头共享锚点。Motion Context 承接上一段的音视频 latent，导出时将重复画面和对应原声同步裁掉。
 - **人物和对白可参考**。Ref2VA 可以同时接收人物图、音色参考、首尾帧和对白时间引导。
+- **独立机位的动作镜可不锁画面**。在该段设 `conditioning_mode: reference_only`、`cut_in: true`，用 `reference_prompt` 按输入顺序说明场面图、演员身份和动作。场面图只作参考；不要同时指定中间姿势锚点或前镜运动上下文。设 `ref_sampling: flex_renoise` 可使用 Flex 六步节点和逐步重加噪；无台词镜可用 `lock_native_ambience: true` 配合同场 `native_sound_reference` 单独引导原声，不锁画面。未选用此模式的已有镜头仍走原流程。
 - **面向成片**。可按原声对齐字幕。逐集验收原生尺寸、H3 原声、口型和面部质量。[交付标准](AGENTS.md)
 
 ## 第 1 集 · 装穷赴婚约
@@ -191,6 +192,12 @@ ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,nb_fr
 
 ## 5. 换成自己的关键帧、对白和字幕
 
+### 分集开拍前预审参考图
+
+有集号的项目先运行 `python reference_review.py prepare examples/ep11/project.json`，生成本集的 `reference_review.json`。把分镜、角色、场景和封面底图与定版实图及相邻镜头并排看。逐张记录人脸、衣装、道具、场景与站位的观察，符合的图标记为 `passed`。连续场景要能认出同一件外套与内搭，同一个道具也要接得上所在的手、位置和动作结果。
+
+发现冲突时运行 `python reference_review.py reject examples/ep11/project.json --file 参考图路径 --reason "具体问题"`，随正确的定版图整张重生，保存原图和生成回执。替换后重新运行 `prepare` 并逐图复核。新版本若换了路径，在原退用记录的 `replacement` 填入新图绝对路径。最后运行 `python reference_review.py check examples/ep11/project.json`。工作台显示预审进度，采样入口会核对实际图像文件、退用记录与上传的图片。
+
 ### 关键帧与连续机位
 
 1. 准备两张或更多图片，按 `01.png`、`02.png`、`03.png` 排列。同角色和同机位保持相同的造型、光源、视线和物体位置。
@@ -223,6 +230,8 @@ mkdir -p my-scene/frames
 选择口齿清楚、带自然停顿的录音，录下的整句应能放进该镜头的时间内。`context_length` 为 5 时，同机位续段的参考 WAV 在开头预留 5/24 秒，程序会裁掉这段引导头并将剩余声音放在续段的正确位置。模型输出的人声、动作声和环境声从同一次 H3 采样中解码。
 
 剧集构建器的同机位续段默认带入前一段的 22 帧画面及原声运动上下文，渲染后按帧去掉重叠。阶段性的动作可以在 `camera_beats` 里指定开始姿态、动作进程和 `open_tail`。洒落等只发生一次的动作可以在中段设置 `motion_anchor`，后续镜头从动作结果接起。可见群演按场景安排各自的表演，并可通过 `crowd_regions` 指定复核区域。`renders/分集目录/continuity_qc.json` 保存背景运动、接点和静止边缘裁剪记录。
+
+冲突戏用 `camera_beats[].action_beats` 写出按帧排列的表演节拍。每拍填写 `frames`（起始帧与结束帧上界）、`action`（谁先动）、`reaction`（对手如何回应）及 `physical_detail`（重心、接触或道具变化），描述会按时间写入 H3 提示词。需要约束多个明确姿态时，在同一镜头用 `motion_anchors` 按发生顺序绑定审核过的整图。交审时在这些镜头的 `performance_review` 记录最终文件的 `sha256`、`status: passed`、正速与慢放复验，以及与成片帧号相符的逐拍观察和动作声。表演复验通过后才能交付。
 
 需要随原声定位字幕时，在完成该场戏的渲染后安装转写依赖并运行封装。 `faster-whisper` 在 CPU 上运行，权重保存在 Hugging Face 缓存。模型转写需与 `speech_text` 吻合，随后输出带字幕的 MP4 和独立 SRT。
 

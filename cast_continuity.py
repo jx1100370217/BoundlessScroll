@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent
 CAST_LOCK = ROOT / "production/identity/cast-lock.json"
 LEAD_FACE_LOCK = CAST_LOCK.with_name("lead-faces-from-ep09.json")
 LEAD_MOTION_LOCK = CAST_LOCK.with_name("lead-motion-from-ep09.json")
+EP02_CAST_LOCK = CAST_LOCK.parent / "ep02-cast-10-25/定妆参照.json"
 GROUPS = {
     "王秀兰和林雪晴": ("王秀兰", "林雪晴"),
     "佣人们": ("庄园男佣", "庄园女佣"),
@@ -60,7 +61,8 @@ def install_references(destination, actors, versions, cast_path=CAST_LOCK):
         if not role:
             raise ValueError(f"Missing canonical face and voice for {name}")
         record = {"name": name}
-        kinds = ("face", "voice", "motion") if "motion" in role else ("face", "voice")
+        kinds = ["face", "voice"]
+        kinds.extend(kind for kind in ("motion", "reference_profile") if kind in role)
         for kind in kinds:
             source = verify_asset(cast_path.parent, role[kind])
             path = reference_dir / (role[kind]["sha256"][:16] + source.suffix)
@@ -113,6 +115,20 @@ def read_lock_for_episode(number):
                 raise ValueError(f"主演运动参照须来自实际验收原片 {name}")
             verify_asset(LEAD_MOTION_LOCK.parent, record)
             locked[name]["motion"] = record
+    if 10 <= number <= 25:
+        pins = load(EP02_CAST_LOCK)["roles"]
+        for name in ("林雪晴", "王秀兰"):
+            pin, actor = pins[name], locked[name]
+            angles = {face["sha256"]: face for face in actor["face_samples"]}
+            if (actor["source"]["episode"] != 2 or actor["source"]["sha256"] != pin["source"]["sha256"]
+                    or actor["face"]["sha256"] != pin["primary"]["sha256"]
+                    or actor["face"].get("frame") != pin["frame"]
+                    or actor["voice"]["sha256"] != pin["voice"]["sha256"]
+                    or pin["alternate"]["sha256"] not in angles):
+                raise ValueError(f"第{number}集的{name}须使用第2集定妆的正侧脸和原声")
+            profile = angles[pin["alternate"]["sha256"]]
+            verify_asset(CAST_LOCK.parent, profile)
+            locked[name] = dict(actor, reference_profile=profile)
     return version, locked
 
 

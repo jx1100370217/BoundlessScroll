@@ -52,17 +52,35 @@ def continuation_metrics(width, height):
     return size, size + 6
 
 
+def scene_card_metrics(text, width, height):
+    lines = text.splitlines()
+    if not lines or any(not line.strip() for line in lines):
+        raise ValueError('A scene card needs a time or location label')
+    size = round(min(width, height) * .059)
+    step, gap = round(size * 1.20), round(size * .40)
+    return lines, size, step, gap
+
+
 def card_bounds(card, width, height):
     kind = card["variant"]
     if kind == "name":
         margin = round(width * .066)
         x = width - margin - 137 if card.get("side") == "right" else margin
+        if "left" in card:
+            x = round(width * card["left"])
         return x, round(height * card.get("top", .18)), 137, 276
     if kind == "end":
         size, step = continuation_metrics(width, height)
         w, h = size + 32, step * len(card["text"]) + 16
         center = round(width * {"left": .175, "center": .5}.get(card.get("side"), .825))
         top = min(round(height * card.get("top", .34)), int(height * .80) - h)
+        return center - w // 2, top, w, h
+    if kind == "scene":
+        lines, size, step, gap = scene_card_metrics(card["text"], width, height)
+        w = size + 46
+        h = 28 + step * sum(map(len, lines)) + gap * (len(lines) - 1)
+        center = round(width * {"left": .11, "center": .5}.get(card.get("side"), .89))
+        top = min(round(height * card.get("top", .13)), int(height * .80) - h)
         return center - w // 2, top, w, h
     align = {"left": .275, "right": .725}.get(card.get("side"), .5)
     return round(width * align) - 207, round(height * card.get("top", .077)) - 73, 414, 164
@@ -99,6 +117,9 @@ def position_cards(source, cards, geometry, detector_path):
                             for side in ("left", "right")]
                 choices += [dict(card, side=side, top=.49) for side in ("right", "left")]
                 choices.append(dict(card, side="center", top=.095))
+            elif card["variant"] == "scene":
+                choices += [dict(card, side=side, top=top) for top in (.12, .24, .40)
+                            for side in ("right", "left")]
             else:
                 choices += [dict(card, side=side, top=.077)
                             for side in ("center", "right", "left")]
@@ -137,7 +158,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
     for card in cards:
         kind = card["variant"]
         start, end = (timestamp(card[key], fps) for key in ("start_frame", "end_frame_exclusive"))
-        fade = r"\fad(330,0)" if kind == "end" else r"\fad(333,300)"
+        fade = {"end": r"\fad(330,0)", "scene": r"\fad(165,240)"}.get(kind, r"\fad(333,300)")
 
         def event(layer, style, tags, value):
             events.append(f"Dialogue: {layer},{start},{end},{style},,0,0,0,,{{{tags}{fade}}}{value}")
@@ -167,6 +188,19 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
                 event(1, "Brush", fr"\an5\pos({x - outer * 5},{y})\fs{size}\1c&HBBE6FA&\bord2.6\shad3",
                       ass_text(char))
             continue
+        if kind == "scene":
+            left, top, w, h = card_bounds(card, width, height)
+            lines, size, step, gap = scene_card_metrics(card["text"], width, height)
+            x, y = left + w // 2, top + 14 + step // 2
+            rectangle(left, top, w, h, "120B08", "59")
+            stripe = left + 7 if card.get("side") == "left" else left + w - 9
+            rectangle(stripe, top + 12, 2, h - 24, "394C9C", "2C")
+            for line in lines:
+                for char in line:
+                    event(1, "Brush", fr"\an5\pos({x},{y})\fs{size}\1c&HBBE6FA&\bord1.5", ass_text(char))
+                    y += step
+                y += gap
+            continue
         left, top, w, _ = card_bounds(card, width, height)
         x, y = left + w // 2, top + 73
         rectangle(left, top, w, 164, "100C08", "42")
@@ -186,7 +220,8 @@ def compile_cards(timeline, script, episode, content):
              for shot in shots}
     events = []
     time_cards = content.get("timeCards", content.get("titleCards", []))
-    for card in content["nameCards"] + [card for card in time_cards if card.get("variant") == "time"]:
+    for card in (content["nameCards"] + [card for card in time_cards if card.get("variant") == "time"]
+                 + content.get("sceneCards", [])):
         shot = by_id[card["anchor"]]
         start = shot["start_frame"] + round(card.get("offset", 0) * fps)
         end = start + round(card["duration"] * fps)

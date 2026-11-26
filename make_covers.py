@@ -27,8 +27,13 @@ def fit_font(value, path, size, width):
     raise ValueError("Split the cover title into shorter lines")
 
 
-def photograph(path, width, height, focus):
+def photograph(path, width, height, focus, source_box=None):
     with Image.open(path) as source:
+        if source_box:
+            x0, y0, x1, y1 = source_box
+            if not (0 <= x0 < x1 <= source.width and 0 <= y0 < y1 <= source.height):
+                raise ValueError(f"封面取景超出底图范围 {source_box}")
+            source = source.crop(source_box)
         picture = source.convert("RGB")
     factor = max(width / picture.width, height / picture.height)
     picture = picture.resize((round(picture.width * factor), round(picture.height * factor)),
@@ -75,7 +80,7 @@ def background(row, root, *, whole=False):
         mask.paste(blend.resize((97, HEIGHT)), (0, 0))
         picture.paste(second, (488, 0), mask)
     else:
-        picture = photograph(paths[0], WIDTH, HEIGHT, focus[0])
+        picture = photograph(paths[0], WIDTH, HEIGHT, focus[0], row.get("source_box"))
     tint = {"warm": (21, 12, 17), "cool": (11, 15, 26), "wine": (29, 10, 19)}[row.get("tone", "warm")]
     if whole:
         ambient = picture
@@ -205,6 +210,8 @@ def main():
                    "cover_3x4": save(cover.crop(CROP), "3x4"), "cover_9x16": save(cover, "9x16")}
         if row.get("generation_receipt"):
             receipt["generation_receipt"] = row["generation_receipt"]
+        if row.get("source_box"):
+            receipt["source_box"] = row["source_box"]
         if "release_copy" in row:
             receipt["release_copy"] = save_release_copy(out, image_name, manifest["title"], label, row["release_copy"],
                                                         ai_generated=manifest.get("ai_generated", False))

@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import requests
 
 from episode_review import AWAITING_REVIEW, REGISTRATION
+from reference_review import REPORT as REFERENCE_REPORT, require_review
 from production_progress import DIRECTORY, read_json
 
 
@@ -449,6 +450,19 @@ def snapshot(root, selected, engine, media):
     if awaiting_review:
         stages[6] = phase_step(True, False, "合成导出", "初版已合成", "renders")
         stages[7] = phase_step(False, False, "交付", "复验后交审片", "renders")
+    reference_review = read_json(project.manifest.parent / REFERENCE_REPORT, {})
+    if reference_review or (episode_number and not movie):
+        checked, detail = False, "待逐图复核"
+        if reference_review:
+            try:
+                require_review(project.manifest, config)
+                checked, detail = True, "逐图复核通过"
+            except (OSError, ValueError, KeyError):
+                rows = reference_review.get("assets", {}).values()
+                rejected = sum(row.get("status") == "regenerate" for row in rows)
+                if rejected:
+                    detail = f"{rejected} 张需整图重生"
+        stages.insert(3, phase_step(checked, False, "参考图预审", detail, "storyboard"))
     video = media_url(media, preview)
     subtitle = media_url(media, preview.with_suffix(".srt")) if preview else None
     if revised_movie:

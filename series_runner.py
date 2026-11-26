@@ -11,6 +11,7 @@ from native_media import DialogueMismatch
 from native_qa import ShotRejected
 from package_episode import CaptionPlacementError, load, package
 from production_progress import read_json, track
+from reference_review import ReferenceReviewRequired
 from render_series import THERE, render_series
 from run_workflow import save_json
 
@@ -172,6 +173,11 @@ def run(args):
         try:
             render_series(args.source, None if managed_review else args.output / "原声母版",
                           number, number, dialogue_retries=2)
+        except ReferenceReviewRequired as error:
+            report["episodes"][key].update(status="needs_reference_review", error=str(error))
+            save_json(state, report)
+            print(f"第 {number} 集参考图待预审：{error}", flush=True)
+            return
         except (DialogueMismatch, ShotRejected) as error:
             report["episodes"][key].update(status="needs_shot_review", error=str(error))
             save_json(state, report)
@@ -192,7 +198,7 @@ def run(args):
                 package(base_dir / f"{title}.mp4", timeline, script, number, cards,
                         args.brush_font, candidate, args.face_detector)
                 if managed_review:
-                    register_draft(base_dir, candidate, timeline_path, out, cast_version=cast_version)
+                    register_draft(base_dir, candidate, timeline_path, out, cast_version=cast_version, manifest=manifest)
         except CaptionPlacementError as error:
             report["episodes"][key].update(status="needs_card_placement", error=str(error))
             save_json(state, report)

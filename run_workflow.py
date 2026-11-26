@@ -12,6 +12,7 @@ import time
 import requests
 
 from production_progress import read_json, track
+from reference_review import require_review
 
 
 BASE = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
@@ -75,14 +76,17 @@ def build_graph(cfg, segment, first, last, folder, index, seed, previous_folder)
             graph["24"] = node("MiniMaxH3AddGuide", positive=["8", 0], latent=["8", 1],
                                frame_idx=start, audio_vae=["21", 0], audio=audio)
             graph["9"]["inputs"]["conditioning"] = ["24", 0]
-    if anchor := segment.get("motion_anchor"):
-        graph["30"] = node("LoadImage", image=anchor["image"])
-        graph["29"] = node("MiniMaxH3AddGuide", positive=["8", 0], latent=["8", 1], vae=["3", 0],
-                           image=["30", 0], frame_idx=anchor["frame"])
+    motion_guide = ["8", 0]
+    for guide_id, image_id, anchor in motion_guide_nodes(segment):
+        graph[image_id] = node("LoadImage", image=anchor["image"])
+        graph[guide_id] = node("MiniMaxH3AddGuide", positive=motion_guide, latent=["8", 1], vae=["3", 0],
+                               image=[image_id, 0], frame_idx=anchor["frame"])
+        motion_guide = [guide_id, 0]
+    if motion_guide != ["8", 0]:
         if segment.get("guide_audio"):
-            graph["24"]["inputs"]["positive"] = ["29", 0]
+            graph["24"]["inputs"]["positive"] = motion_guide
         else:
-            graph["9"]["inputs"]["conditioning"] = ["29", 0]
+            graph["9"]["inputs"]["conditioning"] = motion_guide
     if previous_folder:
         graph["19"] = node("MiniMaxH3MotionContextLoadLatent", latent_path=previous_folder,
                            clip_index=index - 1)
@@ -92,9 +96,24 @@ def build_graph(cfg, segment, first, last, folder, index, seed, previous_folder)
     return graph
 
 
+def motion_guide_nodes(segment):
+    anchors = list(segment.get("motion_anchors", ()))
+    if anchor := segment.get("motion_anchor"):
+        anchors.insert(0, anchor)
+    for index, anchor in enumerate(anchors):
+        guide_id, image_id = ("29", "30") if index == 0 else (str(200 + 2 * index), str(201 + 2 * index))
+        yield guide_id, image_id, anchor
+
+
 def reference_take(graph, segment):
     """Use the same anchor-plus-reference graph as the accepted hybrid takes."""
     source = graph["8"]["inputs"]
+    unlocked = segment.get('conditioning_mode') == 'reference_only'
+    if unlocked and (not segment.get('identity_references') or '19' in graph or
+                     {'context_frames','context_latent'} & graph['9']['inputs'].keys() or segment.get('first_from_previous') or
+                     segment.get('motion_anchor') or segment.get('motion_anchors') or
+                     not segment.get('reference_prompt', '').strip()):
+        raise ValueError('纯参考镜须独立起镜，提供参考提示词，不得附带定帧或续镜上下文')
     audio = segment.get("guide_audio")
     speech = segment.get("speech_text", "")
     body = segment["prompt"].split("integrated_multimodal_description:", 1)[1]
@@ -106,8 +125,12 @@ def reference_take(graph, segment):
     if audio:
         graph["23"]["inputs"]["audio"] = audio
         reference_inputs["ref_audios.ref_audio_0"] = ["23", 0]
-        subjects.append("<Audio 1> carries the scripted words and their timing.")
-        retention.append("Use <Audio 1> for the words and timing.")
+        if segment.get("native_sound_reference"):
+            subjects.append("<Audio 1> is the recorded action sound for this shot.")
+            retention.append("Time the action and its sound together as in <Audio 1>.")
+        else:
+            subjects.append("<Audio 1> carries the scripted words and their timing.")
+            retention.append("Use <Audio 1> for the words and timing.")
     sound_index = int(bool(audio))
     motion_index = 0
     for idx, role in enumerate(identities, 1):
@@ -124,18 +147,26 @@ def reference_take(graph, segment):
             motion_index += 1
             subjects.append(f'<Video {motion_index}> shows the approved facial motion of {role["name"]}.')
             retention.append(f'Preserve the face in <Video {motion_index}> through turns and speech in the present scene.')
-        if role["speaking"]:
+        if role["speaking"] or unlocked:
+            if unlocked and sound_index >= 3:
+                raise ValueError('H3 最多容纳三份独立声音参照，请拆镜而非丢弃角色声音')
             voice_node = str(60 + sound_index)
             graph[voice_node] = node("LoadAudio", audio=role["voice"]["file"])
             reference_inputs[f"ref_audios.ref_audio_{sound_index}"] = [voice_node, 0]
             sound_index += 1
             subjects.append(f'<Audio {sound_index}> is the established speaking voice of {role["name"]}.')
             retention.append(f'Keep {role["name"]} speaking in the same vocal identity as <Audio {sound_index}>.')
-    if not identities:
+    if not identities and not segment.get("native_sound_reference"):
         subjects = ["<Picture 1> is the first composition and scene-identity reference. "
                     "<Audio 1> carries the target voice and timing."]
         retention = ["Keep the positions, people, clothing and props of <Picture 1>.",
                      "Follow the spoken performance in <Audio 1>."]
+    for idx, ref in enumerate(segment.get("supplementary_references", ()), len(identities) + 1):
+        image_node = str(130 + idx)
+        graph[image_node] = node("LoadImage", image=ref["file"])
+        reference_inputs[f"ref_images.ref_image_{idx}"] = [image_node, 0]
+        subjects.append(f'<Picture {idx + 1}> shows {ref["role"]}.')
+        retention.append(f'Use <Picture {idx + 1}> for that subject detail.')
     delivery = f" Heard aloud in the scene: <d>[Chinese] {speech}</d>" if speech else ""
     prompt = (
         "subject_definitions:\n" + "\n".join(subjects) + "\n\n"
@@ -153,6 +184,21 @@ def reference_take(graph, segment):
                       prompt=prompt, width=source["width"], height=source["height"],
                       length=source["length"], ref_image_size="match",
                       **reference_inputs)
+    if unlocked:
+        graph['8']['inputs']['prompt'] = segment['reference_prompt']
+        graph.pop('7')  # Picture 1 remains a semantic scene reference, not a timed pixel guide.
+        if not speech and not segment.get('lock_native_ambience'):
+            graph.pop('24', None)  # Can guide ambience independently without pinning any picture.
+            graph['9']['inputs']['conditioning'] = ['8', 0]
+        elif segment.get('lock_native_ambience') and ('24' not in graph or not segment.get('native_sound_reference')):
+            raise ValueError('单独引导环境声需要经核验的同场录音')
+        if segment.get('ref_sampling') == 'flex_renoise':
+            shift = graph['5']['inputs']['shift_video']
+            knots = (1., .75, .5, .25, .10, .04, 0.)
+            sigmas = [shift*t / (1. + (shift-1.)*t) for t in knots]
+            graph['11']['inputs']['sampler_name'] = 'lcm'  # Flow CONST re-noises each clean prediction.
+            graph['12'] = node('ManualSigmas', sigmas=','.join(format(s, '.10g') for s in sigmas))
+        return graph
     guide = ["8", 0]
     if "19" not in graph or not identities:
         graph["27"] = node("MiniMaxH3AddGuide", positive=guide, latent=["8", 1], vae=["3", 0],
@@ -162,9 +208,9 @@ def reference_take(graph, segment):
         graph["28"] = node("MiniMaxH3AddGuide", positive=guide, latent=["8", 1], vae=["3", 0],
                            image=["7", 0], frame_idx=-1)
         guide = ["28", 0]
-    if "29" in graph:
-        graph["29"]["inputs"]["positive"] = guide
-        guide = ["29", 0]
+    for guide_id, _, _ in motion_guide_nodes(segment):
+        graph[guide_id]["inputs"]["positive"] = guide
+        guide = [guide_id, 0]
     if "24" in graph:
         graph["24"]["inputs"]["positive"] = guide
     else:
@@ -201,14 +247,25 @@ def prepare_segment(session, folder, segment, uploads):
     segment = dict(segment)
     if guide := segment.get("guide_audio"):
         segment["guide_audio"] = send(guide)
+    elif sound := segment.get("native_sound_reference"):
+        segment["guide_audio"] = send(sound)
+    extra = list(segment.get("supplementary_references", ()))
+    for role in segment.get("identity_references", ()):
+        profile = role.get("reference_profile")
+        if profile and not any(ref["sha256"] == profile["sha256"] for ref in extra):
+            extra.append(dict(profile, role=f'the approved alternate facial view of {role["name"]}'))
+    if extra:
+        segment["supplementary_references"] = [dict(ref, file=send(ref["file"])) for ref in extra]
     if anchor := segment.get("motion_anchor"):
         segment["motion_anchor"] = dict(anchor, image=send(anchor["image"]))
+    if anchors := segment.get("motion_anchors"):
+        segment["motion_anchors"] = [dict(anchor, image=send(anchor["image"])) for anchor in anchors]
     if references := segment.get("identity_references"):
         uploaded = []
         for role in references:
             item = dict(role)
             kinds = ["face"]
-            if role["speaking"]:
+            if role["speaking"] or segment.get('conditioning_mode') == 'reference_only':
                 kinds.append("voice")
             if "motion" in role:
                 kinds.append("motion")
@@ -249,6 +306,7 @@ def frame_count(path):
 def run(manifest, output):
     cfg = json.loads(manifest.read_text(encoding="utf-8"))
     if cfg.get("native_episode"):
+        require_review(manifest, cfg)
         episode = manifest.parent / cfg["native_episode"]
         engine = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8189")
         with track(manifest, output, "sampling", "sampled", engine=engine, fresh=True):
@@ -274,6 +332,8 @@ def reusable_take(graph, output, label):
 
 
 def sample_clip(session, graph, output, label, index, needs_latent, progress, *, front=False):
+    manifest = Path(progress.data["manifest"])
+    require_review(manifest, read_json(manifest, {}), graph)
     key = take_key(graph, output)
     folder = f"h3_multi_fl2va/{key}"
     graph["18"]["inputs"]["filename_prefix"] = f"{folder}/shot{index:03}"
@@ -323,9 +383,14 @@ def sample_clip(session, graph, output, label, index, needs_latent, progress, *,
 def verify_cast_inputs(manifest, cfg):
     from cast_continuity import CAST_LOCK, read_lock_for_episode, verify_asset
     from package_episode import digest
+    from performance_direction import action_description
 
     cast_version = cfg.get("cast_lock_sha256")
     episode = cfg.get("episode")
+    for group in cfg.get("groups", ()):
+        for shot in group["segments"]:
+            if "action_beats" in shot:
+                action_description(shot["action_beats"], shot["num_frames"], shot["id"])
     if episode is not None and episode >= 9:
         from episode_handoff import requires_previous_ending
         if bool(cfg.get("cross_episode")) != requires_previous_ending(episode):
@@ -338,11 +403,17 @@ def verify_cast_inputs(manifest, cfg):
     if cast_version != actual or not cfg.get("native_audio"):
         raise ValueError("Compile again with the current canonical cast references and native H3 sound")
     storyboard = CAST_LOCK.parent / manifest.parent.name / "storyboard.json"
+    if storyboard_file := cfg.get("storyboard_file"):
+        storyboard = manifest.parent / storyboard_file
     if not storyboard.is_file() or cfg.get("storyboard_sha256") != digest(storyboard):
         raise ValueError("Compile again with the reviewed staging and keyframes")
     for group in cfg["groups"]:
         for shot in group["segments"]:
             speakers = {speaker for line in shot.get("guide_lines", ()) for speaker in line["speakers"]}
+            for ref in shot.get("supplementary_references", ()):
+                verify_asset(manifest.parent, ref)
+            if sound := shot.get("native_sound_reference"):
+                verify_asset(manifest.parent, {"file": sound, "sha256": shot["native_sound_reference_sha256"]})
             if shot.get("guide_audio"):
                 if not speakers or not shot.get("guide_audio_sha256"):
                     raise ValueError(f'{shot["id"]}: timed guide must use the locked voice')
@@ -353,18 +424,21 @@ def verify_cast_inputs(manifest, cfg):
             for role in references:
                 actor = actors[role["name"]]
                 kinds = ["face"]
-                if role["speaking"]:
+                if role["speaking"] or shot.get('conditioning_mode') == 'reference_only':
                     kinds.append("voice")
                 if "motion" in actor:
                     kinds.append("motion")
+                if "reference_profile" in role:
+                    kinds.append("reference_profile")
                 for kind in kinds:
                     ref = role.get(kind, {})
-                    if ref.get("sha256") != actor[kind]["sha256"]:
+                    if kind not in actor or ref.get("sha256") != actor[kind]["sha256"]:
                         raise ValueError(f'{shot["id"]}: {role["name"]} uses a different {kind}')
                     verify_asset(manifest.parent, ref)
 
 
 def render_sequence(manifest, cfg, output, progress):
+    require_review(manifest, cfg)
     verify_cast_inputs(manifest, cfg)
     cast_version = cfg.get("cast_lock_sha256")
     context = cfg.get("context_length", 22)
@@ -484,7 +558,7 @@ def render_sequence(manifest, cfg, output, progress):
                     graph["19"]["inputs"]["clip_index"] = handoff["motion_index"]
                     if "24" in graph:
                         graph["24"]["inputs"]["frame_idx"] = context
-                if references or (guided and attempt >= 2):
+                if references or segment.get('conditioning_mode') == 'reference_only' or (guided and attempt >= 2):
                     graph = reference_take(graph, segment)
                 candidates.append(graph)
             if checked:

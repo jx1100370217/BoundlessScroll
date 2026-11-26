@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 from cast_continuity import read_lock_for_episode
 from package_episode import PACKAGE_LAYOUT_VERSION, digest, load
+from performance_direction import verify_action_review
 from production_progress import ProductionProgress, read_json
 from run_workflow import save_json
 
@@ -22,7 +23,7 @@ def checked_export(movie, expected=None):
             and receipt.get("sha256") == digest(movie))
 
 
-def register_draft(output, candidate, timeline, delivery, *, cast_version=None):
+def register_draft(output, candidate, timeline, delivery, *, cast_version=None, manifest=None):
     if not checked_export(candidate):
         raise ValueError("The internal cut has no matching packaging receipt")
     record = {
@@ -36,6 +37,8 @@ def register_draft(output, candidate, timeline, delivery, *, cast_version=None):
     }
     if cast_version:
         record["cast_lock_sha256"] = cast_version
+    if manifest is not None:
+        record.update(manifest=str(manifest.resolve()), manifest_sha256=digest(manifest))
     save_json(output / REGISTRATION, record)
     return record
 
@@ -47,6 +50,8 @@ def validate_proof(proof, timeline, expected, cast_version=None, groups=None):
         raise ValueError("Continuity review is for a different cut")
     if cast_version and proof.get("cast_lock_sha256") != cast_version:
         raise ValueError("The cut has no cast continuity review against the locked references")
+    if cast_version and groups is None:
+        raise ValueError("The cut is missing the locked cast and staging plan")
     shots = proof.get("shots", [])
     joins = proof.get("joins", [])
     if len(shots) != len(slots) or len(joins) != len(slots) - 1 or not proof.get("checks"):
@@ -55,8 +60,11 @@ def validate_proof(proof, timeline, expected, cast_version=None, groups=None):
         if (note.get("path") != slot["path"] or note.get("used_frames") !=
                 [slot["start_frame"], slot["end_frame_exclusive"]] or not note.get("visual")):
             raise ValueError(f"Review does not match shot {slot['path']}")
-        if cast_version:
+        if groups is not None:
             segment = groups[slot["group"] - 1]["segments"][slot["segment"] - 1]
+            if action := segment.get("action_beats"):
+                verify_action_review(action, note.get("performance_review", {}), note["used_frames"], expected)
+        if cast_version:
             cast_review = note.get("cast_review", {})
             if not note.get("blocking_review"):
                 raise ValueError(f"Missing staging review for shot {slot['path']}")
@@ -119,8 +127,12 @@ def publish_review(output, manifest):
     if recorded := record.get("timeline_sha256"):
         if digest(timeline) != recorded:
             raise ValueError("The edit timeline changed after the cut was registered")
+    if manifest_path := record.get("manifest"):
+        manifest = Path(manifest_path)
+        if digest(manifest) != record["manifest_sha256"]:
+            raise ValueError("The shot plan changed after the cut was registered")
     cast_version = record.get("cast_lock_sha256")
-    config = load(manifest) if cast_version else {}
+    config = load(manifest) if cast_version or Path(manifest).is_file() else {}
     if cast_version and cast_version != read_lock_for_episode(config.get("episode"))[0]:
         raise ValueError("The cast references changed after the cut was sampled")
     groups = config.get("groups")
