@@ -244,9 +244,9 @@ def compile_episode(source, number, destination):
                 if continuing:
                     action += (' Start in the action already underway in the carried-over frames. '
                                'Advance that action from its current state while preserving direction and eyelines.')
-                action += (' Visible background people make small independent actions already appropriate to this '
-                           'setting, such as turning to a neighbor or adjusting a cup, at staggered times. '
-                           'Continue the ongoing movement through the last frames.')
+                action += (' Visible background actors attend to the staged events from their own positions. '
+                           'Their reactions begin when they notice the cue. Quiet listeners can hold their gaze. '
+                           'Carry the actual weight, hand position and attention into the next shot.')
                 if speakers:
                     action += (' The timed Mandarin speech is performed once in this order: '
                                + ' then '.join(speakers) + '. Only the active speaker articulates the words.')
@@ -258,6 +258,8 @@ def compile_episode(source, number, destination):
             sound = beat.get('soundscape_en', 'Natural location sounds, distinct close voices and soft room tone.')
             segment = dict(id=shot_id, prompt=format_prompt(action, count, open_tail, sound), num_frames=count,
                            dialogue_parts=chunk, keyframes=['frames/' + p.name for p in (head, head if open_tail else endpoint)])
+            if target := beat.get('eyeline', run.get('eyeline')):
+                segment['eyeline'] = target
             if action_beats is not None:
                 segment['action_beats'] = action_beats
             if open_tail:

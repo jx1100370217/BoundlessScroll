@@ -107,8 +107,19 @@ def motion_guide_nodes(segment):
         yield guide_id, image_id, anchor
 
 
+def needs_voice_reference(segment, role):
+    if role['speaking']:
+        return True
+    if segment.get('active_speaker_voices_only'):
+        return False
+    ambience_rehearsal = segment.get('lock_native_ambience') and segment.get('performance_motion_reference')
+    return segment.get('conditioning_mode') == 'reference_only' and not ambience_rehearsal
+
+
 def reference_take(graph, segment):
     """Use the same anchor-plus-reference graph as the accepted hybrid takes."""
+    from performance_direction import eyeline_target
+
     source = graph["8"]["inputs"]
     unlocked = segment.get('conditioning_mode') == 'reference_only'
     if unlocked and (not segment.get('identity_references') or '19' in graph or
@@ -153,7 +164,7 @@ def reference_take(graph, segment):
             motion_index += 1
             subjects.append(f'<Video {motion_index}> shows the approved facial motion of {role["name"]}.')
             retention.append(f'Preserve the face in <Video {motion_index}> through turns and speech in the present scene.')
-        if role["speaking"] or unlocked:
+        if needs_voice_reference(segment, role):
             if unlocked and sound_index >= 3:
                 raise ValueError('H3 最多容纳三份独立声音参照，请拆镜而非丢弃角色声音')
             voice_node = str(60 + sound_index)
@@ -182,9 +193,20 @@ def reference_take(graph, segment):
         video = f"<Video {motion_index + 1}>"
         rehearsal_definition = f'{video} is the silent Blender rehearsal. {rehearsal["role_en"]}'
         rehearsal_retention = (f"{video}: partially_preserved - follow its blocking, weight shifts, timing and camera. "
+                              "Follow the rehearsal for whom each person addresses, the height of an observed object, "
+                              "and how their eyes, neck and shoulders turn. A nod or tilt follows its acting beat. "
                               "Keep the live-action faces, clothes, lighting and objects from the supplied picture references.")
+        if target := eyeline_target(segment):
+            rehearsal_retention += f" The staged target of attention in this shot is {target}."
         subjects.append(rehearsal_definition)
         retention.append(rehearsal_retention)
+    detail = segment.get('performance_detail_reference')
+    if detail:
+        if not rehearsal or motion_index+1 >= 3:
+            raise ValueError('表演细部须与完整白模配对，且占用独立视频参考槽')
+        attach_video(motion_index+1, detail['file'])
+        detail_definition = f'<Video {motion_index+2}> is {detail["role_en"]}'
+        subjects.append(detail_definition)
     delivery = f" Heard aloud in the scene: <d>[Chinese] {speech}</d>" if speech else ""
     pixel_context = graph["9"]["inputs"].get("context_frames")
     if rehearsal:
@@ -219,7 +241,10 @@ def reference_take(graph, segment):
         if rehearsal:
             if not all(heading in custom for heading in ('\n\nsummary:', '\n\ndetailed_description:')):
                 raise ValueError("带白模的纯参考提示词须明确划分 Ref2VA 段落")
-            custom = custom.replace('\n\nsummary:', f'\n{rehearsal_definition}\n\nsummary:', 1)
+            definitions = [rehearsal_definition]
+            if detail:
+                definitions.append(detail_definition)
+            custom = custom.replace('\n\nsummary:', '\n'+'\n'.join(definitions)+'\n\nsummary:', 1)
             custom = custom.replace('\n\ndetailed_description:',
                                     f'\n{rehearsal_retention}\n\ndetailed_description:', 1)
         graph['8']['inputs']['prompt'] = custom
@@ -299,6 +324,11 @@ def prepare_segment(session, folder, segment, uploads):
         if Path(uploaded).stem != rehearsal["sha256"]:
             raise ValueError(f'上传的白模文件与本镜的 SHA-256 不符 {rehearsal["file"]}')
         segment["performance_motion_reference"] = dict(rehearsal, file=uploaded)
+    if detail := segment.get('performance_detail_reference'):
+        uploaded = send(detail['file'])
+        if Path(uploaded).stem != detail['sha256']:
+            raise ValueError('上传的动作细部与白模细部文件不一致')
+        segment['performance_detail_reference'] = dict(detail, file=uploaded)
     if anchor := segment.get("motion_anchor"):
         segment["motion_anchor"] = dict(anchor, image=send(anchor["image"]))
     if anchors := segment.get("motion_anchors"):
@@ -308,7 +338,7 @@ def prepare_segment(session, folder, segment, uploads):
         for role in references:
             item = dict(role)
             kinds = ["face"]
-            if role["speaking"] or segment.get('conditioning_mode') == 'reference_only':
+            if needs_voice_reference(segment, role):
                 kinds.append("voice")
             if "motion" in role:
                 kinds.append("motion")

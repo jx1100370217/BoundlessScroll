@@ -52,11 +52,11 @@ def continuation_metrics(width, height):
     return size, size + 6
 
 
-def scene_card_metrics(text, width, height):
+def scene_card_metrics(text, width, height, font_size=None):
     lines = text.splitlines()
     if not lines or any(not line.strip() for line in lines):
         raise ValueError('A scene card needs a time or location label')
-    size = round(min(width, height) * .059)
+    size = font_size or round(min(width, height) * .059)
     step, gap = round(size * 1.20), round(size * .40)
     return lines, size, step, gap
 
@@ -72,14 +72,14 @@ def card_bounds(card, width, height):
     if kind == "end":
         size, step = continuation_metrics(width, height)
         w, h = size + 32, step * len(card["text"]) + 16
-        center = round(width * {"left": .175, "center": .5}.get(card.get("side"), .825))
+        center = round(width * card.get("center_x", {"left": .175, "center": .5}.get(card.get("side"), .825)))
         top = min(round(height * card.get("top", .34)), int(height * .80) - h)
         return center - w // 2, top, w, h
     if kind == "scene":
-        lines, size, step, gap = scene_card_metrics(card["text"], width, height)
+        lines, size, step, gap = scene_card_metrics(card["text"], width, height, card.get("font_size"))
         w = size + 46
         h = 28 + step * sum(map(len, lines)) + gap * (len(lines) - 1)
-        center = round(width * {"left": .11, "center": .5}.get(card.get("side"), .89))
+        center = round(width * card.get("center_x", {"left": .11, "center": .5}.get(card.get("side"), .89)))
         top = min(round(height * card.get("top", .13)), int(height * .80) - h)
         return center - w // 2, top, w, h
     align = {"left": .275, "right": .725}.get(card.get("side"), .5)
@@ -190,7 +190,7 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
             continue
         if kind == "scene":
             left, top, w, h = card_bounds(card, width, height)
-            lines, size, step, gap = scene_card_metrics(card["text"], width, height)
+            lines, size, step, gap = scene_card_metrics(card["text"], width, height, card.get("font_size"))
             x, y = left + w // 2, top + 14 + step // 2
             rectangle(left, top, w, h, "120B08", "59")
             stripe = left + 7 if card.get("side") == "left" else left + w - 9

@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from cast_continuity import read_lock_for_episode
 from package_episode import PACKAGE_LAYOUT_VERSION, digest, load
-from performance_direction import verify_action_review
+from performance_direction import eyeline_target, verify_action_review
 from production_progress import ProductionProgress, read_json
 from run_workflow import save_json
 
@@ -62,6 +62,15 @@ def validate_proof(proof, timeline, expected, cast_version=None, groups=None):
             raise ValueError(f"Review does not match shot {slot['path']}")
         if groups is not None:
             segment = groups[slot["group"] - 1]["segments"][slot["segment"] - 1]
+            if target := eyeline_target(segment):
+                review = note.get('eyeline_review') or {}
+                if not isinstance(review, dict) or review.get('target') != target:
+                    raise ValueError(f"本镜的成片视线复核与分镜目标不符 {slot['path']}")
+                fields = ('observed_target', 'neck_and_shoulders', 'head_motion')
+                if review.get('visibility') == 'not_visible':
+                    fields = ('visibility_note',)
+                if not all(isinstance(review.get(key), str) and review[key].strip() for key in fields):
+                    raise ValueError(f"本镜缺少实际成片中的视线、头颈及点头动机复核 {slot['path']}")
             if action := segment.get("action_beats"):
                 verify_action_review(action, note.get("performance_review", {}), note["used_frames"], expected)
         if cast_version:

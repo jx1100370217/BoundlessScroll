@@ -3,6 +3,12 @@
 from pathlib import Path
 
 
+def eyeline_target(shot):
+    rehearsal = shot.get('performance_motion_reference') or {}
+    track = rehearsal.get('eyeline_track') or {}
+    return shot.get('eyeline') or track.get('target')
+
+
 def load_performance_reference(folder, shot):
     from package_episode import digest, load
 
@@ -10,10 +16,13 @@ def load_performance_reference(folder, shot):
     if not marks.is_file():
         return None
     record = load(marks)
-    return dict(file=record['video'], sha256=record['video_sha256'], source=record['source'],
+    ref = dict(file=record['video'], sha256=record['video_sha256'], source=record['source'],
                 source_sha256=record['source_sha256'], source_frames=[0, record['frames']], fps=record['fps'],
                 audio_present=False, marks=str(marks.relative_to(folder)), marks_sha256=digest(marks),
                 role_en=record['role_en'])
+    if 'eyeline_track' in record:
+        ref['eyeline_track'] = record['eyeline_track']
+    return ref
 
 
 def require_performance_reference(folder, shot):
@@ -45,10 +54,31 @@ def require_performance_reference(folder, shot):
             or not marks.get('camera') or not marks.get('continuity')):
         raise ValueError(f'{shot_id}: 待复核当前白模版的动作、机位和接点')
     action_description(marks.get('beats'), count, shot_id, minimum_beats=1)
+    track = marks.get('eyeline_track')
+    if target := shot.get('eyeline'):
+        reviewed_target = marks.get('eyeline') or (track or {}).get('target')
+        if reviewed_target != target:
+            raise ValueError(f'{shot_id}: 白模预审须核对分镜中的受话人或注视物')
+    if track != ref.get('eyeline_track'):
+        raise ValueError(f'{shot_id}: 本镜的注视目标或逐帧白模记录与送审版本不符')
+    if track:
+        if (track.get('frames') != count
+                or not track.get('target') or (shot.get('eyeline') and shot['eyeline'] != track['target'])):
+            raise ValueError(f'{shot_id}: 本镜的注视目标或逐帧白模记录与送审版本不符')
+        verify_asset(folder, track)
     streams = probe(video, '-show_entries', 'stream=codec_type,r_frame_rate,nb_frames')['streams']
     if (len(streams) != 1 or streams[0].get('codec_type') != 'video'
             or streams[0].get('r_frame_rate') != '24/1' or streams[0].get('nb_frames') != str(count)):
         raise ValueError(f'{shot_id}: 白模实际帧数、帧率或音轨与记录不符')
+    if detail := shot.get('performance_detail_reference'):
+        if (detail.get('source_sha256') != ref['source_sha256'] or detail.get('full_reference_sha256') != ref['sha256']
+                or detail.get('frames') != count or detail.get('fps') != 24 or detail.get('audio_present') is not False
+                or detail.get('status') != 'passed' or not detail.get('normal_speed') or not detail.get('slow_playback')):
+            raise ValueError(f'{shot_id}: 动作细部须来自本镜同一 Blender 工程并按相同时序复验')
+        detail_file = verify_asset(folder, detail)
+        detail_streams = probe(detail_file, '-show_entries', 'stream=codec_type,r_frame_rate,nb_frames')['streams']
+        if detail_streams != streams:
+            raise ValueError(f'{shot_id}: 动作细部和全景白模时序不一致')
     return video
 
 
